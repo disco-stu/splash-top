@@ -1,0 +1,1210 @@
+#!/usr/bin/env python3
+"""splash-top – Echtzeit-Monitor für den lokalen Splash-Server.
+
+Fragt periodisch (Standard: 1 s) die /status-API des Splash-Servers ab und
+stellt dar:
+
+  * Serverzustand, Modell, Laufzeit (Uptime), Speicher-, KV- und Cache-Lage
+  * Laufzeitkennzahlen: Throughput (tok/s), Draft-Akzeptanz, TTFT/ITL
+  * die verbundenen Sessions: die gerade laufenden Inferenz-Requests der
+    angeschlossenen Agents (claude, opencode, codex, hermes, pi) – jede
+    aktive Anfrage ist ein Session-Turn, mit Phase, Token-Fortschritt und
+    Alter; dazu Warteschlange, Frontend- und Connection-Auslastung.
+
+Aufruf:
+    splash-top [--host HOST] [--port PORT] [--api-key KEY]
+               [--interval SEKUNDEN] [--url BASIS-URL]
+
+Der API-Key wird aus --api-key, der Umgebung SPLASH_API_KEY oder – als
+Best-Effort – aus der Umgebung des Server-Prozesses (serve record)
+übernommen.
+
+Tasten:
+    q      beenden
+    r      sofort aktualisieren
+    p      Ansicht pausieren / fortsetzen
+    m      Speicher-Detail (RAM-Aufschlüsselung, RAM↔SSD-Herkunft)
+    + / -  Abfrageintervall ändern
+    h      Hilfe ein-/ausblenden
+"""
+
+import argparse
+import curses
+import json
+import locale
+import os
+import re
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8000
+SPARK = "▁▂▃▄▅▆▇█"
+HISTORY = 240          # Samples für die Verlaufs-Darstellung
+FETCH_TIMEOUT = 4      # Sekunden pro HTTP-Abfrage
+
+
+# --------------------------------------------------------------------------
+# Formatierung
+# --------------------------------------------------------------------------
+
+def human_bytes(n):
+    if n is None:
+        return "–"
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000.0 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000.0
+
+
+def human_tokens(n):
+    return "–" if n is None else f"{n:,}"
+
+
+def human_dur(seconds):
+    if seconds is None:
+        return "–"
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, sec = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}:{sec:02d}"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}:{minutes:02d}:{sec:02d}"
+    days, hours = divmod(hours, 24)
+    return f"{days}d {hours}:{minutes:02d}"
+
+
+def fmt_ms(ms):
+    if ms is None:
+        return "–"
+    if ms < 1000:
+        return f"{ms:.0f}ms"
+    return f"{ms / 1000:.2f}s"
+
+
+def fmt_rate(mbps):
+    """Eine Dateileserate in MB/s (oder GB/s) als Text."""
+    if mbps is None:
+        return "–"
+    if mbps >= 1000:
+        return f"{mbps / 1000:.1f} GB/s"
+    if mbps >= 10:
+        return f"{mbps:.0f} MB/s"
+    return f"{mbps:.1f} MB/s"
+
+
+def bar(frac, width):
+    frac = 0.0 if frac is None else max(0.0, min(1.0, frac))
+    filled = int(round(frac * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def sparkline(values, width):
+    values = list(values)[-width:]
+    if not values:
+        return ""
+    lo, hi = min(values), max(values)
+    span = hi - lo
+    out = []
+    for v in values:
+        idx = 0 if span <= 0 else int((v - lo) / span * (len(SPARK) - 1))
+        out.append(SPARK[idx])
+    return "".join(out)
+
+
+# --------------------------------------------------------------------------
+# Server-Erkennung (serve record, API-Key)
+# --------------------------------------------------------------------------
+
+def runtime_dir():
+    return Path.home() / "Library" / "Application Support" / "Splash" / "runtime"
+
+
+def read_serve_record(port):
+    """Der serve-record des Servers: {pid, phase, …} – auch wenn der HTTP-
+    Dienst noch nicht lauscht (Phase starting/warming/…)."""
+    try:
+        return json.loads((runtime_dir() / f"serve-{port}.json").read_text())
+    except Exception:
+        return None
+
+
+def discover_api_key(port):
+    """Best-Effort: SPLASH_API_KEY aus der Umgebung des Server-Prozesses
+   lesen (ps eww), damit das Tool ohne Konfiguration funktioniert."""
+    record = read_serve_record(port) or {}
+    pid = record.get("pid")
+    if not pid:
+        return None
+    try:
+        out = subprocess.run(
+            ["ps", "eww", "-p", str(pid)],
+            capture_output=True, text=True, timeout=3,
+        ).stdout
+    except Exception:
+        return None
+    match = re.search(r"(?:^|\s)SPLASH_API_KEY=(\S+)", out)
+    return match.group(1) if match else None
+
+
+def read_swap_usage():
+    """macOS: Swap-Belegung host-weit aus vm.swapusage; None wo nicht verfügbar."""
+    import sys as _sys
+    if _sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.run(
+            ["sysctl", "-n", "vm.swapusage"],
+            capture_output=True, text=True, timeout=2,
+        ).stdout
+    except Exception:
+        return None
+    match = re.search(
+        r"total\s*=\s*([\d.,]+)\s*([KMGT])\s+used\s*=\s*([\d.,]+)\s*([KMGT])", out
+    )
+    if not match:
+        return None
+    def value(num, unit):
+        scale = {"K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}[unit]
+        return float(num.replace(",", ".")) * scale
+    return {
+        "total": value(match.group(1), match.group(2)),
+        "used": value(match.group(3), match.group(4)),
+    }
+
+
+# --------------------------------------------------------------------------
+# Abfrage-Thread
+# --------------------------------------------------------------------------
+
+class Snapshot:
+    def __init__(self):
+        self.status = None    # das /status-JSON
+        self.kind = None      # None | "down" | "auth" | "http"
+        self.error = None
+        self.ts = 0.0         # Zeitpunkt einer erfolgreichen Abfrage
+        self.record = None    # serve record
+        self.key_source = None
+        self.swap = None      # macOS: {total, used} aus vm.swapusage
+
+
+class Fetcher(threading.Thread):
+    """Fragt /status im Hintergrund ab, damit die Oberfläche reagieren bleibt."""
+
+    def __init__(self, base_url, api_key, port, key_source=None):
+        super().__init__(daemon=True)
+        self.base_url = base_url
+        self.port = port
+        self.api_key = api_key
+        self.key_source = key_source
+        self.interval = 1.0
+        self._lock = threading.Lock()
+        self._snap = Snapshot()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+
+    def stop(self):
+        self._stop.set()
+        self._wake.set()
+
+    def wake(self):
+        self._wake.set()
+
+    def latest(self):
+        with self._lock:
+            return self._snap
+
+    def run(self):
+        while not self._stop.is_set():
+            started = time.monotonic()
+            snap = self._fetch()
+            if snap.kind == "auth" and self.key_source != "auto":
+                # Einmal automatisch einen Key aus dem Server-Prozess lesen.
+                key = discover_api_key(self.port)
+                if key:
+                    self.api_key = key
+                    self.key_source = "auto"
+                    snap = self._fetch()
+            snap.record = read_serve_record(self.port)
+            snap.swap = read_swap_usage()
+            with self._lock:
+                self._snap = snap
+            self._wake.clear()
+            self._wake.wait(max(0.05, self.interval - (time.monotonic() - started)))
+
+    def _fetch(self):
+        snap = Snapshot()
+        snap.key_source = self.key_source
+        request = urllib.request.Request(self.base_url + "/status")
+        if self.api_key:
+            request.add_header("Authorization", "Bearer " + self.api_key)
+        try:
+            with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT) as resp:
+                snap.status = json.loads(resp.read().decode("utf-8", "replace"))
+            snap.ts = time.time()
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                snap.kind, snap.error = "auth", f"HTTP {exc.code}: API-Key abgelehnt"
+            else:
+                snap.kind, snap.error = "http", f"HTTP {exc.code}"
+        except Exception as exc:
+            snap.kind = "down"
+            snap.error = getattr(exc, "strerror", None) or str(exc) or exc.__class__.__name__
+        return snap
+
+
+# --------------------------------------------------------------------------
+# Zustand der Oberfläche
+# --------------------------------------------------------------------------
+
+class UI:
+    def __init__(self, fetcher, interval, base_url):
+        self.fetcher = fetcher
+        self.interval = interval
+        self.base_url = base_url
+        self.paused = False
+        self.help = False
+        self.detail = False
+        self.hist_decode = []
+        self.hist_sessions = []
+        self.last_ts = 0.0
+        self.last_draw = 0.0
+        self.last_draw_ts = -1.0
+        self.frozen = None
+        # Live-Raten aus kumulierten Zählern (Delta je Abfrage, EMA-geglättet)
+        self.rates = {}        # name -> MB/s
+        self.rate_prev = {}    # name -> (bytes, ts)
+        self.rate_ts = 0.0
+
+    def set_interval(self, value):
+        self.interval = max(0.3, min(10.0, value))
+        self.fetcher.interval = self.interval
+
+    @staticmethod
+    def cumulative_reads(status):
+        """Kumulierte Datei-/SSD-Lesezähler, aus deren Delta die Live-Rate folgt."""
+        experts = status.get("streamed_experts") or {}
+        table = status.get("streamed_table") or {}
+        return {
+            "experts": ((experts.get("prefill") or {}).get("read_bytes") or 0)
+                       + ((experts.get("decode") or {}).get("read_bytes") or 0),
+            "embeddings": table.get("read_bytes") or 0,
+        }
+
+    def sample(self, snap):
+        """Neue Kennzahlen in den Verlauf übernehmen (ein Sample je Abfrage)."""
+        status = snap.status
+        if not status or snap.ts == self.last_ts:
+            return
+        self.last_ts = snap.ts
+        metrics = status.get("metrics") or {}
+        batch = metrics.get("current_decode_batch") or {}
+        tps = batch.get("tokens_per_second") if batch.get("valid") else None
+        if tps is not None:
+            self.hist_decode.append(tps)
+            del self.hist_decode[:-HISTORY]
+        self.hist_sessions.append(len(status.get("active_requests") or []))
+        del self.hist_sessions[:-HISTORY]
+        # Raten: Delta der kumulierten Zähler je Zeitspanne, geglättet
+        current = self.cumulative_reads(status)
+        if self.rate_ts and snap.ts - self.rate_ts > 0.1:
+            dt = snap.ts - self.rate_ts
+            for name, value in current.items():
+                previous = self.rate_prev.get(name)
+                if previous is not None and value >= previous[0]:
+                    instant = (value - previous[0]) / dt / 1e6  # MB/s
+                    old = self.rates.get(name)
+                    self.rates[name] = instant if old is None else 0.6 * old + 0.4 * instant
+                self.rate_prev[name] = (value, snap.ts)
+            self.rate_ts = snap.ts
+        elif not self.rate_prev:
+            for name, value in current.items():
+                self.rate_prev[name] = (value, snap.ts)
+            self.rate_ts = snap.ts
+
+
+# --------------------------------------------------------------------------
+# Zeichnen
+# --------------------------------------------------------------------------
+
+ATTRS = {}
+
+
+def make_attrs():
+    attrs = {
+        "plain": 0,
+        "ok": curses.A_BOLD,
+        "warn": curses.A_BOLD,
+        "err": curses.A_BOLD,
+        "accent": curses.A_BOLD,
+        "hdr": curses.A_BOLD,
+        "dim": curses.A_DIM,
+        "rev": curses.A_REVERSE,
+    }
+    if not curses.has_colors():
+        return attrs
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+    except curses.error:
+        return attrs
+    curses.init_pair(1, curses.COLOR_GREEN, -1)
+    curses.init_pair(2, curses.COLOR_YELLOW, -1)
+    curses.init_pair(3, curses.COLOR_RED, -1)
+    curses.init_pair(4, curses.COLOR_CYAN, -1)
+    curses.init_pair(5, curses.COLOR_WHITE, -1)
+    attrs.update({
+        "ok": curses.color_pair(1) | curses.A_BOLD,
+        "warn": curses.color_pair(2) | curses.A_BOLD,
+        "err": curses.color_pair(3) | curses.A_BOLD,
+        "accent": curses.color_pair(4),
+        "hdr": curses.color_pair(5) | curses.A_BOLD,
+        "dim": curses.A_DIM,
+    })
+    return attrs
+
+
+def put(scr, y, x, text, attr=0, width=None):
+    """Ein Segment schreiben, abgeschnitten auf `width` Spalten."""
+    try:
+        height, max_w = scr.getmaxyx()
+        if y < 0 or y >= height or x >= max_w:
+            return
+        if width is None:
+            width = max_w - x
+        width = min(width, max_w - x)
+        if width <= 0 or not text:
+            return
+        scr.addstr(y, x, text[:width], attr)
+    except curses.error:
+        pass
+
+
+def put_segs(scr, y, x, segs, width):
+    """Eine Zeile aus (Text, Farbname)-Segmenten schreiben."""
+    for text, key in segs:
+        if x >= width:
+            break
+        put(scr, y, x, text, ATTRS.get(key, 0), width=width - x)
+        x += len(text)
+
+
+def panel(title, prio, lines):
+    return {"title": title, "prio": prio, "lines": lines}
+
+
+def server_state(snap):
+    if snap.status:
+        if snap.status.get("ready"):
+            return "BEREIT", "ok"
+        return "LADE", "warn"
+    if snap.kind == "auth":
+        return "AUTH FEHLGESCHLAGEN", "err"
+    phase = (snap.record or {}).get("phase")
+    if phase in ("starting", "warming"):
+        return f"STARTET ({phase})", "warn"
+    if phase == "recovering":
+        return "ERHOLT (recovering)", "warn"
+    if phase == "failed":
+        return "SERVER FEHLGESCHLAGEN", "err"
+    if snap.kind is None and snap.ts == 0.0:
+        return "VERBINDE …", "warn"
+    return "GETRENNT", "err"
+
+
+def draw_header(scr, y, w, snap, base_url):
+    state, color = server_state(snap)
+    # Kopfleiste
+    left = f" SPLASH-TOP · {state} "
+    right = datetime.now().strftime("%H:%M:%S") + " "
+    put(scr, y, 0, " " * w, ATTRS["rev"], width=w)
+    put(scr, y, 0, left, ATTRS["rev"], width=w)
+    put(scr, y, w - len(right), right, ATTRS["rev"], width=w)
+    y += 1
+
+    status = snap.status or {}
+    instance = status.get("instance") or {}
+    model = instance.get("model") or "–"
+    put_segs(scr, y, 1, [
+        ("● ", color),
+        (state + "  ", color),
+        (model, "plain"),
+    ], w)
+    y += 1
+
+    bits = [base_url]
+    host = instance.get("host")
+    port = instance.get("port")
+    if host is not None and port is not None:
+        bits.append(f"lauscht auf {host}:{port}")
+    if instance.get("pid"):
+        bits.append(f"PID {instance['pid']}")
+    started = instance.get("started_at")
+    if started:
+        bits.append(f"seit {human_dur(time.time() - started)}")
+        bits.append("Start " + datetime.fromtimestamp(started).strftime("%H:%M:%S"))
+    schema = status.get("schema_version")
+    if schema is not None:
+        bits.append(f"Schema {schema}")
+    if snap.key_source == "auto":
+        bits.append("Key auto")
+    put(scr, y, 1, " · ".join(bits), ATTRS["dim"], width=w - 1)
+    y += 1
+
+    if snap.kind == "auth":
+        put_segs(scr, y, 1, [
+            ("⚠ ", "err"),
+            ("API-Key abgelehnt – SPLASH_API_KEY setzen oder splash-top --api-key …", "warn"),
+        ], w)
+        y += 1
+    elif snap.kind == "down" and snap.error:
+        put_segs(scr, y, 1, [
+            ("⚠ ", "err"),
+            (f"Server nicht erreichbar ({snap.error})", "warn"),
+        ], w)
+        y += 1
+    return y + 1
+
+
+def draw_laufzeit(scr, y, w, ui, snap):
+    status = snap.status or {}
+    metrics = status.get("metrics") or {}
+    decode_batch = metrics.get("current_decode_batch") or {}
+    prefill_batch = metrics.get("current_prefill_batch") or {}
+    cache = status.get("cache") or {}
+    ttft = metrics.get("ttft_ms") or {}
+    itl = metrics.get("itl_ms") or {}
+
+    dec_now = decode_batch.get("tokens_per_second") if decode_batch.get("valid") else None
+    pre_now = prefill_batch.get("tokens_per_second") if prefill_batch.get("valid") else None
+
+    lines = []
+    segs = [("Decode ", "hdr"),
+            (f"{dec_now:.1f}" if dec_now is not None else "–", "ok"),
+            (" tok/s", "plain")]
+    if metrics.get("decode_tokens_per_second") is not None:
+        segs += [("  (Schnitt ", "dim"),
+                 (f"{metrics['decode_tokens_per_second']:.1f}", "dim"),
+                 (")", "dim")]
+    if decode_batch.get("valid") and decode_batch.get("width"):
+        segs += [("   Batch-Breite ", "dim"), (str(decode_batch["width"]), "plain")]
+    segs += [("    Prefill ", "hdr"),
+             (f"{pre_now:.1f}" if pre_now is not None else "–", "accent"),
+             (" tok/s", "plain")]
+    if metrics.get("prefill_tokens_per_second") is not None:
+        segs += [("  (Schnitt ", "dim"),
+                 (f"{metrics['prefill_tokens_per_second']:.1f}", "dim"), (")", "dim")]
+    lines.append(segs)
+
+    drafted = metrics.get("drafted_tokens")
+    accepted = metrics.get("accepted_draft_tokens")
+    rate = metrics.get("draft_acceptance_rate")
+    if drafted:
+        lines.append([
+            ("Draft-Akzeptanz ", "hdr"),
+            (f"{rate * 100:.1f}%" if rate is not None else "–", "ok"),
+            (f"  ({human_tokens(accepted)}/{human_tokens(drafted)} Tokens)", "dim"),
+        ])
+
+    lines.append([
+        ("TTFT ", "hdr"),
+        (f"p50 {fmt_ms(ttft.get('p50'))}", "plain"),
+        (f" · p95 {fmt_ms(ttft.get('p95'))}", "dim"),
+        ("    ITL ", "hdr"),
+        (f"p50 {fmt_ms(itl.get('p50'))}", "plain"),
+        (f" · p95 {fmt_ms(itl.get('p95'))}", "dim"),
+    ])
+
+    if cache:
+        lines.append([
+            ("Prefix-Cache ", "hdr"),
+            (f"{cache.get('hit_rate', 0) * 100:.1f}%", "ok"),
+            (" Blöcke · ", "plain"),
+            (f"{cache.get('token_hit_rate', 0) * 100:.1f}%", "ok"),
+            (" Tokens · ", "plain"),
+            (human_tokens(cache.get("reused_tokens")), "plain"),
+            (" Tokens reused", "dim"),
+        ])
+
+    spark_w = max(10, min(48, w - 24))
+    spark = sparkline(ui.hist_decode, spark_w)
+    if spark:
+        lines.append([
+            ("Decode-Verlauf ", "hdr"),
+            (spark, "ok"),
+            (f"  {max(ui.hist_decode):.0f} tok/s Peak", "dim"),
+        ])
+    return lines
+
+
+def draw_sessions(scr, y, w, ui, snap):
+    status = snap.status or {}
+    active = status.get("active_requests") or []
+    admission = status.get("admission") or {}
+    frontend = status.get("frontend") or {}
+    state = status.get("state") or {}
+
+    waiting = (admission.get("waiting") or 0) + (frontend.get("waiting") or 0)
+    lanes = state.get("active_lanes")
+    lines = [[
+        ("Aktive Sessions: ", "hdr"),
+        (str(len(active)), "ok" if active else "plain"),
+        (f"  · Lanes {lanes if lanes is not None else '–'}", "plain"),
+        (f"  · Wartend {waiting}", "warn" if waiting else "dim"),
+    ]]
+
+    if not active:
+        lines.append([("keine aktiven Sessions – Server idle", "dim")])
+        return lines
+
+    # Spalten aufbauen (schmale Terminals lassen Spalten fallen)
+    bar_w = 20
+    if w < 118:
+        bar_w = 14
+    if w < 96:
+        bar_w = 10
+    show_priority = w >= 88
+    show_kv = w >= 112
+
+    def hcell(text, width, right=False):
+        text = text.rjust(width) if right else text.ljust(width)
+        return (text + " ", "hdr")
+
+    header = [hcell("ID", 4, True), hcell("PHASE", 8)]
+    if show_priority:
+        header.append(hcell("PRIORITÄT", 10))
+    header += [
+        hcell("PROMPT", 9, True),
+        hcell("GENERIERT/MAX", bar_w + 12, True),
+        hcell("FORTSCHRITT", bar_w + 5),
+        hcell("ALTER", 7, True),
+    ]
+    if show_kv:
+        header.append(hcell("KV", 8))
+    lines.append(header)
+
+    for req in active:
+        rid = str(req.get("id", "?"))
+        phase = str(req.get("phase", "?"))
+        prompt = human_tokens(req.get("prompt_tokens"))
+        gen = req.get("generated_tokens") or 0
+        max_new = req.get("max_new_tokens") or 0
+        frac = (gen / max_new) if max_new else 0.0
+        age = human_dur((req.get("age_ms") or 0) / 1000.0)
+        progress = f"{bar(frac, bar_w)} {frac * 100:3.0f}%"
+        phase_attr = "ok" if phase == "decode" else "accent"
+        line = [(rid.rjust(4) + " ", "plain"), (phase.ljust(8) + " ", phase_attr)]
+        if show_priority:
+            line.append((str(req.get("priority", "?")).ljust(10) + " ", "plain"))
+        line.append((prompt.rjust(9) + " ", "plain"))
+        line.append(
+            (f"{human_tokens(gen)}/{human_tokens(max_new)}".rjust(bar_w + 12) + " ", "plain")
+        )
+        line.append((progress.ljust(bar_w + 5) + " ", "ok" if frac > 0 else "dim"))
+        line.append((age.rjust(7) + " ", "plain"))
+        if show_kv:
+            line.append((str(req.get("kv_mode", "")).ljust(8), "dim"))
+        lines.append(line)
+    return lines
+
+
+def draw_queue(scr, y, w, snap):
+    status = snap.status or {}
+    frontend = status.get("frontend") or {}
+    http = status.get("http") or {}
+    connections = (http.get("connections") or {})
+    admission = status.get("admission") or {}
+    scheduler = status.get("scheduler") or {}
+    requests = status.get("requests") or {}
+    transport = status.get("transport") or {}
+
+    lines = [[
+        ("Frontend ", "hdr"),
+        (f"aktiv {frontend.get('active', '–')}/{frontend.get('preparation_capacity', '?')}", "plain"),
+        ("   Connections ", "hdr"),
+        (f"{connections.get('active', '–')}/{connections.get('capacity', '?')}", "plain"),
+        ("   Scheduler ", "hdr"),
+        (f"queued {scheduler.get('queued', '–')}", "plain"),
+        (f" · prefill {scheduler.get('prefilling', '–')}", "plain"),
+        (f" · decode {scheduler.get('decoding', '–')}", "plain"),
+    ]]
+    lines.append([
+        ("Admission ", "hdr"),
+        (f"wartend {admission.get('waiting', '–')}", "plain"),
+        (f" (Speicher {admission.get('waiting_memory', '–')}", "dim"),
+        (f" · Nebenläufigkeit {admission.get('waiting_concurrency', '–')})", "dim"),
+    ])
+    lines.append([
+        ("Requests ", "hdr"),
+        (f"{requests.get('submitted', '–')} übersandt", "plain"),
+        (f" · {requests.get('completed', '–')} fertig", "ok"),
+        (f" · {requests.get('failed', '–')} Fehler", "err" if requests.get("failed") else "dim"),
+        (f" · {requests.get('cancelled', '–')} Abbruch", "dim"),
+        (f" · {requests.get('timed_out', '–')} Timeout", "dim"),
+    ])
+    lines.append([
+        ("Transport ", "hdr"),
+        (f"pending {transport.get('pending', '–')}/{transport.get('pending_limit', '?')}", "plain"),
+        ("   Restarts ", "hdr"),
+        (str(transport.get("restarts", "–")), "plain"),
+        ("   Metal ", "hdr"),
+        ("gesund" if (status.get("metal") or {}).get("healthy") else "FEHLER",
+         "ok" if (status.get("metal") or {}).get("healthy") else "err"),
+    ])
+    return lines
+
+
+def draw_speicher(scr, y, w, ui, snap):
+    status = snap.status or {}
+    actual = status.get("memory_actual") or {}
+    plan = status.get("memory_plan") or {}
+    budget = (plan.get("budget") or {})
+    kv = status.get("kv") or {}
+    state = status.get("state") or {}
+    disk = status.get("disk") or {}
+    weights = status.get("weights") or {}
+    governor = status.get("memory_governor") or {}
+    accounts = governor.get("accounts") or []
+    experts = status.get("streamed_experts") or {}
+
+    current = actual.get("current_bytes")
+    peak = actual.get("peak_bytes")
+    hard = budget.get("hard_budget_bytes")
+    frac = (current / hard) if (current and hard) else None
+    bar_w = 24
+    lines = [[
+        ("Metal ", "hdr"),
+        (f"{human_bytes(current)} aktuell", "plain"),
+        (f" · Peak {human_bytes(peak)}", "dim"),
+        (f" · Budget {human_bytes(hard)}", "dim"),
+        ("  ", "plain"),
+        (bar(frac, bar_w), "warn" if (frac or 0) > 0.95 else "ok"),
+        (f" {frac * 100:.0f}%" if frac is not None else "", "plain"),
+    ]]
+
+    # RAM-Budget nach Bereichen (Governor-Konten, absteigend)
+    if accounts:
+        top = sorted(accounts, key=lambda a: -(a.get("current_bytes") or 0))[:4]
+        segs = [("RAM-Budget ", "hdr")]
+        for acc in top:
+            cur = acc.get("current_bytes") or 0
+            if cur <= 0:
+                continue
+            segs += [(f"{acc.get('name', '?')} ", "plain"),
+                     (human_bytes(cur), "accent")]
+            segs.append((" · ", "dim"))
+        headroom = governor.get("headroom_bytes")
+        if headroom is not None:
+            segs += [("Headroom ", "plain"), (human_bytes(headroom), "ok")]
+        lines.append(segs)
+
+    # Herkunft Experten: resident im RAM, Trefferquote, Live-Dateileserate
+    if experts:
+        resident = experts.get("resident")
+        total = experts.get("experts")
+        decode_hit = (experts.get("decode") or {}).get("hit_rate")
+        rate = ui.rates.get("experts")
+        lines.append([
+            ("Experten ", "hdr"),
+            (f"{human_tokens(resident)}/{human_tokens(total)} im RAM", "plain"),
+            (f" · Decode-Treffer {decode_hit * 100:.1f} %" if decode_hit is not None else "", "plain"),
+            (f" · Datei/SSD {fmt_rate(rate)}", "ok" if rate else "dim"),
+            ("  (m = Details)", "dim"),
+        ])
+
+    # KV und Disk: RAM-Seiten gegen SSD-Spill
+    spill = disk.get("kv_bytes")
+    lines.append([
+        ("KV/SSD ", "hdr"),
+        (f"{human_tokens(kv.get('pages_active'))} aktiv · {human_tokens(kv.get('pages_cache'))} Cache", "plain"),
+        (f" · Spill {human_bytes(spill)}", "warn" if spill else "dim"),
+        ("   Disk-Cache ", "hdr"),
+        (human_bytes(disk.get("used_bytes")), "plain"),
+        (f" · States auf SSD {human_bytes(state.get('disk_bytes'))}", "dim"),
+    ])
+
+    pressure = status.get("memory_pressure", "–")
+    thermal = status.get("thermal_state", "–")
+    gpu = ((status.get("gpu_share") or {}).get("percent"))
+    pressure_attr = "ok" if pressure == "normal" else "warn"
+    thermal_attr = "ok" if thermal == "nominal" else "warn"
+    weight_state = "freigegeben" if weights.get("released") else (
+        "wiederherstellung" if weights.get("restoring") else "geladen")
+    lines.append([
+        ("System ", "hdr"),
+        ("Druck ", "plain"), (pressure, pressure_attr),
+        (" · Thermal ", "plain"), (thermal, thermal_attr),
+        (f" · GPU-Share {gpu if gpu is not None else '–'}%", "plain"),
+        (f" · Gewichte {weight_state}", "plain"),
+    ])
+
+    # Host-Ebene: Swap, komprimierter Speicher, verfügbarer RAM
+    telemetry = governor.get("host_telemetry") or {}
+    swap = snap.swap
+    host_segs = [("Host ", "hdr")]
+    if swap:
+        host_segs += [("Swap ", "plain"),
+                      (human_bytes(swap["used"]), "warn" if swap["used"] else "dim"),
+                      (f"/{human_bytes(swap['total'])}", "dim"), (" · ", "dim")]
+    if telemetry.get("compressed_bytes") is not None:
+        host_segs += [("komprimiert ", "plain"),
+                      (human_bytes(telemetry["compressed_bytes"]), "plain"), (" · ", "dim")]
+    if telemetry.get("file_backed_bytes") is not None:
+        host_segs += [("file-backed ", "plain"),
+                      (human_bytes(telemetry["file_backed_bytes"]), "plain"), (" · ", "dim")]
+    available = governor.get("host_available_bytes")
+    if available is not None:
+        host_segs += [("verfügbar ", "plain"), (human_bytes(available), "ok")]
+    if len(host_segs) > 1:
+        lines.append(host_segs)
+    return lines
+
+
+def draw_footer(scr, y, ui, snap):
+    h, w = scr.getmaxyx()
+    updated = "–"
+    if snap.ts:
+        updated = datetime.fromtimestamp(snap.ts).strftime("%H:%M:%S")
+    left = (" q beenden · r aktualisieren · p Pause · m Speicher · +/- Intervall · h Hilfe ")
+    right = f" Update {updated} · Intervall {ui.interval:.1f}s "
+    if ui.paused:
+        right = " PAUSE " + right
+    put(scr, h - 1, 0, " " * w, ATTRS["rev"], width=w)
+    put(scr, h - 1, 0, left, ATTRS["rev"], width=w)
+    put(scr, h - 1, w - len(right), right, ATTRS["rev"], width=w)
+
+
+# --------------------------------------------------------------------------
+# Speicher-Detailansicht (Taste m)
+# --------------------------------------------------------------------------
+
+AREA_COLORS = ("accent", "ok", "warn", "hdr")
+
+
+def stacked_bar(accounts, limit, width):
+    """Ein Balken, dessen Abschnitte den Anteil der RAM-Konten zeigen."""
+    segs = []
+    used = 0
+    for i, acc in enumerate(accounts):
+        cur = acc.get("current_bytes") or 0
+        n = int(round(cur / limit * width)) if limit else 0
+        n = min(n, width - used)
+        if n > 0:
+            segs.append(("█" * n, AREA_COLORS[i % len(AREA_COLORS)]))
+            used += n
+    if used < width:
+        segs.append(("░" * (width - used), "dim"))
+    return segs
+
+
+def memory_sections(status, snap, ui, w):
+    """Die Abschnitte der Detailansicht als (Titel, Zeilen)."""
+    governor = status.get("memory_governor") or {}
+    accounts = sorted(governor.get("accounts") or [],
+                      key=lambda a: -(a.get("current_bytes") or 0))
+    limit = governor.get("limit_bytes") or 0
+    charged = governor.get("charged_bytes")
+    headroom = governor.get("headroom_bytes")
+    pressure = status.get("memory_pressure", "–")
+
+    sections = []
+
+    # --- RAM-Budget nach Bereichen ---
+    rows = [[
+        ("RAM-Budget  ", "hdr"),
+        (f"Limit {human_bytes(limit)}", "plain"),
+        (f" · belegt {human_bytes(charged)}", "plain"),
+        (f" · Headroom {human_bytes(headroom)}",
+         "ok" if (headroom or 0) > 1e9 else "warn"),
+        (f" · Druck {pressure}", "ok" if pressure == "normal" else "warn"),
+    ]]
+    if accounts and limit:
+        bar_w = max(20, min(60, w - 6))
+        rows.append([("[", "dim")] + stacked_bar(accounts, limit, bar_w) + [("]", "dim")])
+        name_w = 14
+        row_bar_w = max(10, min(30, w - (name_w + 26)))
+        rows.append([
+            ("Bereich".ljust(name_w), "hdr"),
+            (" " + "Aktuell".rjust(9), "hdr"),
+            (" " + "Limit".rjust(9) + "  ", "hdr"),
+            ("Anteil am Budget", "hdr"),
+        ])
+        for acc in accounts:
+            cur = acc.get("current_bytes") or 0
+            cap = acc.get("cap_bytes") or 0
+            pct = (cur / limit * 100) if limit else 0.0
+            rows.append([
+                (str(acc.get("name", "?")).ljust(name_w), "plain" if cur else "dim"),
+                (" " + human_bytes(cur).rjust(9), "plain" if cur else "dim"),
+                (" " + human_bytes(cap).rjust(9) + "  ", "dim"),
+                (" " + bar(pct / 100, row_bar_w), "accent" if cur else "dim"),
+                (f" {pct:3.0f}%", "plain" if cur else "dim"),
+            ])
+    denied = governor.get("denied_reservations")
+    if denied is not None:
+        rows.append([
+            (f"Abgelehnte Reservierungen: {human_tokens(denied)}", "dim"),
+            (f" · Wachstum erlaubt: {'ja' if governor.get('growth_allowed') else 'nein'}", "dim"),
+        ])
+    sections.append(("RAM-BUDGET", rows))
+
+    # --- Herkunft: RAM vs. Datei/SSD ---
+    experts = status.get("streamed_experts") or {}
+    table = status.get("streamed_table") or {}
+    kv = status.get("kv") or {}
+    state = status.get("state") or {}
+    disk = status.get("disk") or {}
+    weights = status.get("weights") or {}
+    by_name = {a.get("name"): a for a in accounts}
+    rows = []
+    if experts:
+        pre = experts.get("prefill") or {}
+        dec = experts.get("decode") or {}
+        rows.append([
+            ("Experten (MoE) ", "hdr"),
+            (f"{human_tokens(experts.get('resident'))}/{human_tokens(experts.get('experts'))}"
+             " resident im RAM", "plain"),
+            (f" · Arena {human_bytes(experts.get('arena_bytes'))}", "plain"),
+            (f" · Staging {human_bytes(experts.get('staging_bytes'))}", "dim"),
+        ])
+        rows.append([
+            ("RAM-Treffer ", "plain"),
+            (f"Prefill {(pre.get('hit_rate') or 0) * 100:.1f} %", "plain"),
+            (f" · Decode {(dec.get('hit_rate') or 0) * 100:.1f} %", "plain"),
+            ("  (Rest aus Datei/SSD)   ", "dim"),
+            ("Live: ", "plain"),
+            (fmt_rate(ui.rates.get("experts")), "ok"),
+        ])
+        rows.append([
+            ("kumuliert gelesen ", "dim"),
+            (human_bytes(pre.get("read_bytes")), "dim"),
+            (" (Prefill) · ", "dim"),
+            (human_bytes(dec.get("read_bytes")), "dim"),
+            (" (Decode)", "dim"),
+            (f" · Chunks {experts.get('chunks')}/{experts.get('cap_chunks')}", "dim"),
+        ])
+    if table:
+        pre_t = table.get("prefill") or {}
+        dec_t = table.get("decode") or {}
+        rows.append([
+            ("Embeddings ", "hdr"),
+            (f"Tabelle {human_bytes(table.get('table_bytes'))}", "plain"),
+            (f" · RAM-Cache {human_bytes(table.get('cache_bytes'))}", "plain"),
+            (f" · Zeilen {human_tokens(table.get('cached_rows'))}/"
+             f"{human_tokens(table.get('cache_capacity_rows'))}", "dim"),
+            (f" · Evictions {table.get('evictions', '–')}", "dim"),
+        ])
+        rows.append([
+            ("RAM-Treffer ", "plain"),
+            (f"{(pre_t.get('hit_rate') or 0) * 100:.1f} %", "plain"),
+            (f" / {(dec_t.get('hit_rate') or 0) * 100:.1f} %", "plain"),
+            ("   Live: ", "plain"),
+            (fmt_rate(ui.rates.get("embeddings")), "ok"),
+        ])
+    kv_acc = by_name.get("kv") or {}
+    written_by = disk.get("written_by") or {}
+    rows.append([
+        ("KV-Cache ", "hdr"),
+        (f"RAM belegt {human_bytes(kv_acc.get('current_bytes'))}", "plain"),
+        (f" · Seiten {human_tokens(kv.get('pages_active'))} aktiv, "
+         f"{human_tokens(kv.get('pages_cache'))} Cache, "
+         f"{human_tokens(kv.get('pages_free'))} frei", "plain"),
+    ])
+    rows.append([
+        ("            ", "plain"),
+        (f"SSD-Spill {human_bytes(disk.get('kv_bytes'))}",
+         "warn" if disk.get("kv_bytes") else "dim"),
+        (f" · {human_tokens(disk.get('kv_blocks'))} Blöcke", "dim"),
+        (f" · Demotions {human_bytes(written_by.get('kv_demotions'))}", "dim"),
+        (f" · Kopien {human_bytes(written_by.get('kv_copies'))}", "dim"),
+    ])
+    state_acc = by_name.get("states") or {}
+    rows.append([
+        ("States ", "hdr"),
+        (f"RAM belegt {human_bytes(state_acc.get('current_bytes'))}", "plain"),
+        (f" · {human_tokens(state.get('entries'))} Einträge "
+         f"({state.get('in_use', '–')} in Verwendung)", "plain"),
+        (f" · SSD {human_bytes(state.get('disk_bytes'))}",
+         "plain" if state.get("disk_bytes") else "dim"),
+        (f" · Offloads {state.get('offloads', '–')}", "dim"),
+        (f" · Disk-Hits {state.get('disk_hits', '–')}", "dim"),
+    ])
+    if weights:
+        if weights.get("released"):
+            wstate, wattr = ("wiederherstellung (RAM ↔ SSD)", "warn") \
+                if weights.get("restoring") else ("auf SSD freigegeben", "warn")
+        else:
+            wstate, wattr = "im RAM", "ok"
+        rows.append([
+            ("Gewichte ", "hdr"),
+            (wstate, wattr),
+            (f" · idle-release: {weights.get('idle_release_seconds') or 'aus'}", "dim"),
+            (f" · Restores {weights.get('restores', 0)}", "dim"),
+        ])
+    sections.append(("HERKUNFT RAM ↔ SSD", rows))
+
+    # --- Host (macOS) ---
+    telemetry = governor.get("host_telemetry") or {}
+    swap = snap.swap
+    rows = [[
+        ("Prozess ", "hdr"),
+        (f"Footprint {human_bytes(telemetry.get('phys_footprint_bytes'))}", "plain"),
+        (f" · komprimiert {human_bytes(telemetry.get('compressed_bytes'))}", "plain"),
+        (f" · file-backed {human_bytes(telemetry.get('file_backed_bytes'))}", "plain"),
+        (f" · inactive {human_bytes(telemetry.get('inactive_bytes'))}", "dim"),
+    ]]
+    host_segs = [("System ", "hdr")]
+    if swap:
+        host_segs += [("Swap ", "plain"),
+                      (f"{human_bytes(swap['used'])}/{human_bytes(swap['total'])}",
+                       "warn" if swap["used"] else "dim")]
+    filecache_min = telemetry.get("filecache_min_bytes")
+    if filecache_min:
+        host_segs += [(f" · File-Cache-Boden {human_bytes(filecache_min)}", "plain")]
+    available = governor.get("host_available_bytes")
+    if available is not None:
+        host_segs += [(" · verfügbar ", "plain"), (human_bytes(available), "ok")]
+    reserve = governor.get("host_reserve_bytes")
+    if reserve is not None:
+        host_segs += [(f" · Reserve {human_bytes(reserve)}", "dim")]
+    spare = governor.get("host_spare_bytes")
+    if spare is not None:
+        host_segs += [(f" · Spare {human_bytes(spare)}", "dim")]
+    rows.append(host_segs)
+    sections.append(("HOST (macOS)", rows))
+    return sections
+
+
+def draw_memory_detail(scr, ui, snap, h, w):
+    right = datetime.now().strftime("%H:%M:%S") + " "
+    put(scr, 0, 0, " " * w, ATTRS["rev"], width=w)
+    put(scr, 0, 0, " SPLASH-TOP · SPEICHER-DETAIL ", ATTRS["rev"], width=w)
+    put(scr, 0, w - len(right), right, ATTRS["rev"], width=w)
+
+    status = snap.status
+    if not status:
+        put(scr, 2, 1, "Keine Daten – Server nicht erreichbar.", ATTRS["err"], width=w - 2)
+        if snap.error:
+            put(scr, 3, 1, snap.error, ATTRS["dim"], width=w - 2)
+    else:
+        y = 1
+        skipped = []
+        for title, rows in memory_sections(status, snap, ui, w):
+            if y + len(rows) + 1 > h - 1:
+                skipped.append(title)
+                continue
+            put(scr, y, 0, f"┌─ {title} " + "─" * max(0, w - len(title) - 5) + "┐",
+                ATTRS["accent"], width=w)
+            y += 1
+            for row in rows:
+                put_segs(scr, y, 1, row, w)
+                y += 1
+        if skipped and y < h - 1:
+            put(scr, y, 1, "… ausgeblendet (Terminal zu klein): " + ", ".join(skipped),
+                ATTRS["dim"], width=w - 2)
+
+    updated = datetime.fromtimestamp(snap.ts).strftime("%H:%M:%S") if snap.ts else "–"
+    left = " m/Esc zurück · q beenden · r aktualisieren "
+    right = f" Update {updated} "
+    put(scr, h - 1, 0, " " * w, ATTRS["rev"], width=w)
+    put(scr, h - 1, 0, left, ATTRS["rev"], width=w)
+    put(scr, h - 1, w - len(right), right, ATTRS["rev"], width=w)
+
+
+HELP_TEXT = [
+    ("TASTEN", "hdr"),
+    ("", "plain"),
+    ("  q         beenden", "plain"),
+    ("  r         sofort aktualisieren", "plain"),
+    ("  p         Ansicht pausieren / fortsetzen", "plain"),
+    ("  m         Speicher-Detail: RAM nach Bereichen, RAM↔SSD-Herkunft", "plain"),
+    ("  + / -     Abfrageintervall ändern (0.3–10 s)", "plain"),
+    ("  h         diese Hilfe schließen", "plain"),
+    ("", "plain"),
+    ("INFOS", "hdr"),
+    ("", "plain"),
+    ("  Sessions = laufende Inferenz-Requests der verbundenen Agents", "plain"),
+    ("  (claude, opencode, codex, hermes, pi). Der Server führt keine", "plain"),
+    ("  eigenen Session-Namen: jede aktive Anfrage ist ein Turn.", "plain"),
+    ("", "plain"),
+    ("  Datenquelle: GET /status des Splash-Servers.", "plain"),
+]
+
+
+def draw_help(scr):
+    h, w = scr.getmaxyx()
+    box_w = min(66, w - 4)
+    box_h = min(len(HELP_TEXT) + 2, h - 2)  # Rahmen oben/unten + Textzeilen
+    top = max(0, (h - box_h) // 2)
+    left = max(0, (w - box_w) // 2)
+    for row in range(box_h):
+        y = top + row
+        if y >= h - 1:
+            break
+        if row == 0:
+            put(scr, y, left, "┌" + "─" * (box_w - 2) + "┐", ATTRS["accent"], width=box_w)
+        elif row == box_h - 1:
+            put(scr, y, left, "└" + "─" * (box_w - 2) + "┘", ATTRS["accent"], width=box_w)
+        else:
+            put(scr, y, left, "│" + " " * (box_w - 2) + "│", ATTRS["accent"], width=box_w)
+            if row - 1 < len(HELP_TEXT):
+                text, key = HELP_TEXT[row - 1]
+                put(scr, y, left + 2, text, ATTRS.get(key, 0), width=box_w - 4)
+
+
+def draw(scr, ui):
+    scr.erase()
+    h, w = scr.getmaxyx()
+    if h < 8 or w < 40:
+        put(scr, 0, 0, "Terminal zu klein (min. 40x8)", ATTRS["err"], width=w)
+        scr.refresh()
+        return
+    snap = ui.frozen or ui.fetcher.latest()
+
+    if ui.detail:
+        draw_memory_detail(scr, ui, snap, h, w)
+        scr.refresh()
+        return
+
+    y = draw_header(scr, 0, w, snap, ui.base_url)
+
+    panels = [
+        panel("LAUFZEIT", 2, draw_laufzeit(scr, y, w, ui, snap)),
+        panel(f"SESSIONS ({len((snap.status or {}).get('active_requests') or [])} aktiv)",
+              1, draw_sessions(scr, y, w, ui, snap)),
+        panel("WARTEESCHLANGE & VERBINDUNGEN", 3, draw_queue(scr, y, w, snap)),
+        panel("SPEICHER & CACHE", 4, draw_speicher(scr, y, w, ui, snap)),
+    ]
+
+    skipped = []
+    for p in panels:
+        needed = len(p["lines"]) + 2  # Titel + Leerzeile
+        if y + needed > h - 1:
+            skipped.append(p["title"])
+            continue
+        put(scr, y, 0, f"┌─ {p['title']} " + "─" * max(0, w - len(p["title"]) - 5) + "┐",
+            ATTRS["accent"], width=w)
+        y += 1
+        for line in p["lines"]:
+            put_segs(scr, y, 1, line, w)
+            y += 1
+        y += 1
+
+    if skipped and y < h - 1:
+        put(scr, y, 1, "… ausgeblendet (Terminal zu klein): " + ", ".join(skipped),
+            ATTRS["dim"], width=w - 2)
+
+    draw_footer(scr, h - 1, ui, snap)
+    if ui.help:
+        draw_help(scr)
+    scr.refresh()
+
+
+# --------------------------------------------------------------------------
+# Haupt Schleife
+# --------------------------------------------------------------------------
+
+def run(scr, fetcher, args):
+    global ATTRS
+    ATTRS = make_attrs()
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    scr.keypad(True)
+    scr.timeout(120)
+    ui = UI(fetcher, fetcher.interval, fetcher.base_url)
+
+    while True:
+        ch = scr.getch()
+        if ch == ord("q"):
+            break
+        elif ch == ord("r"):
+            fetcher.wake()
+        elif ch == ord("p"):
+            ui.paused = not ui.paused
+            ui.frozen = ui.fetcher.latest() if ui.paused else None
+        elif ch in (ord("+"), ord("=")):
+            ui.set_interval(ui.interval / 1.4)
+        elif ch == ord("-"):
+            ui.set_interval(ui.interval * 1.4)
+        elif ch == ord("h"):
+            ui.help = not ui.help
+        elif ch == ord("m"):
+            ui.detail = not ui.detail
+        elif ui.detail and ch == 27:  # Esc (in Python-Curses die Byte-Sequenz 27)
+            ui.detail = False
+
+        snap = fetcher.latest()
+        if ui.paused:
+            # Angehalten: nur bei Tastendruck (Hilfe, Resize) neu zeichnen.
+            if ch != -1:
+                try:
+                    draw(scr, ui)
+                except curses.error:
+                    pass
+            continue
+        ui.sample(snap)
+        now = time.monotonic()
+        if ch != -1 or snap.ts != ui.last_draw_ts or now - ui.last_draw > 1.0:
+            ui.last_draw_ts = snap.ts
+            ui.last_draw = now
+            try:
+                draw(scr, ui)
+            except curses.error:
+                pass
+
+
+def main():
+    # UTF-8: Rahmen-, Balken- und Sparklinien-Zeichen brauchen den Locale.
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
+    parser = argparse.ArgumentParser(
+        prog="splash-top",
+        description="Echtzeit-Monitor für den Splash-Server und seine Sessions.",
+    )
+    parser.add_argument("--host", default=DEFAULT_HOST,
+                        help=f"Server-Host (Standard: {DEFAULT_HOST})")
+    parser.add_argument("--port", type=int,
+                        default=int(os.environ.get("SPLASH_PORT", DEFAULT_PORT)),
+                        help=f"Server-Port (Standard: {DEFAULT_PORT} bzw. $SPLASH_PORT)")
+    parser.add_argument("--api-key", default=os.environ.get("SPLASH_API_KEY"),
+                        help="API-Key (Standard: $SPLASH_API_KEY, sonst auto)")
+    parser.add_argument("--interval", type=float, default=1.0,
+                        help="Abfrageintervall in Sekunden (Standard: 1.0)")
+    parser.add_argument("--url", help="vollständige Basis-URL, z. B. http://host:8000")
+    args = parser.parse_args()
+
+    base = args.url.rstrip("/") if args.url else f"http://{args.host}:{args.port}"
+    key = args.api_key
+    key_source = "env" if key else None
+    local = (not args.url) and args.host in ("127.0.0.1", "localhost", "::1")
+    if not key and local:
+        key = discover_api_key(args.port)
+        key_source = "auto" if key else None
+
+    fetcher = Fetcher(base, key, args.port, key_source)
+    fetcher.interval = max(0.3, min(10.0, args.interval))
+    fetcher.start()
+    try:
+        curses.wrapper(run, fetcher, args)
+    finally:
+        fetcher.stop()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
