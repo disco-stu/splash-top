@@ -1,0 +1,8 @@
+line-length = 100
+
+[lint]
+# Bewusste Entscheidungen für ein Monitor-Tool, das nicht sterben darf:
+# an den Stellen subprocess/Datei/HTTP werden beliebige Fehler abgefangen
+# (BLE001) und subprocess.run wertet Exit-Codes nicht aus (PLW1510) —
+# die Ausgabe wird trotz Fehler verwendet bzw. der Fehler angezeigt.
+ignore = ["BLE001", "PLW1510"]
