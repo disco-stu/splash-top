@@ -1,43 +1,43 @@
 # splash-top
 
-Echtzeit-Monitor (ncurses) für den lokalen Splash-Server und seine Sessions.
+Real-time ncurses monitor for the local Splash server and its sessions.
 
-## Start
+## Run
 
 ```bash
-splash-top [--port PORT] [--host HOST] [--api-key KEY] [--interval SEK]
-# oder aus diesem Ordner:
+splash-top [--port PORT] [--host HOST] [--api-key KEY] [--interval SECONDS]
+# or from this folder:
 ./splash-top
 ```
 
-Der API-Key wird aus `--api-key`, `$SPLASH_API_KEY` oder – als Best-Effort –
-aus dem Server-Prozess (serve record) übernommen. Standard: `127.0.0.1:8000`
-bzw. `$SPLASH_PORT`. Mit `--url http://host:port` auch gegen ferne Server.
+The API key comes from `--api-key`, `$SPLASH_API_KEY` or - best effort - from
+the server process (serve record). Default: `127.0.0.1:8000` or `$SPLASH_PORT`.
+With `--url http://host:port` it also works against remote servers.
 
-## Anzeige
+## Display
 
-- **Laufzeit**: Decode/Prefill tok/s (aktuell + Schnitt), Draft-Akzeptanz,
-  TTFT/ITL (p50/p95), Prefix-Cache, Sparkline-Verlauf
-- **Sessions**: laufende Inferenz-Requests der verbundenen Agents
-  (claude, opencode, codex, hermes, pi) mit Phase, Token-Fortschritt und Alter
-- **Warteschlange**: Frontend-, Connection- und Admission-Auslastung,
-  Scheduler-, Transport- und Request-Zähler
-- **Speicher**: RAM-Budget nach Bereichen (Governor-Konten), RAM↔SSD-Herkunft
-  (MoE-Experten-Streams mit Live-Leserate, Embeddings, KV-Spill, States),
-  macOS-Swap, komprimierter Speicher, verfügbarer RAM
+- **Runtime**: decode/prefill tok/s (current + average), draft acceptance,
+  TTFT/ITL (p50/p95), prefix cache, sparkline history
+- **Sessions**: running inference requests of the connected agents
+  (claude, opencode, codex, hermes, pi) with phase, token progress and age
+- **Queue**: frontend, connection and admission load, scheduler, transport
+  and request counters
+- **Memory**: RAM budget by area (governor accounts), RAM-to-SSD sources
+  (MoE expert streams with live read rate, embeddings, KV spill, states),
+  macOS swap, compressed memory, available RAM
 
-## Tasten
+## Keys
 
-| Taste  | Wirkung                                             |
-|--------|-----------------------------------------------------|
-| `q`    | beenden                                              |
-| `r`    | sofort aktualisieren                                 |
-| `p`    | Ansicht pausieren / fortsetzen                       |
-| `m`    | Speicher-Detail (RAM-Budget, RAM↔SSD, Host)          |
-| `+`/`-`| Abfrageintervall ändern (0.3–10 s)                   |
-| `h`    | Hilfe ein-/ausblenden                                |
+| Key    | Action                                           |
+|--------|--------------------------------------------------|
+| `q`    | quit                                             |
+| `r`    | refresh now                                      |
+| `p`    | pause / resume the view                          |
+| `m`    | memory detail (RAM budget, RAM-to-SSD, host)     |
+| `+`/`-`| change poll interval (0.3-10 s)                  |
+| `h`    | toggle help                                      |
 
-## Anforderungen
+## Requirements
 
-Python 3 (nur Standardbibliothek: `curses`, `urllib`) – keine externen
-Abhängigkeiten. macOS. Datenquelle: `GET /status` des Splash-Servers.
+Python 3 (standard library only: `curses`, `urllib`) - no external
+dependencies. macOS. Data source: `GET /status` of the Splash server.
