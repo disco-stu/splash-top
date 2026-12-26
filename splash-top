@@ -7,8 +7,10 @@ Polls the Splash server's /status API periodically (default: 1 s) and shows:
   * runtime metrics: throughput (tok/s), draft acceptance, TTFT/ITL
   * the connected sessions: the inference requests currently running for the
     attached agents (claude, opencode, codex, hermes, pi) - every active
-    request is one session turn, with phase, token progress and age; plus
-    queue, frontend and connection load.
+    request is one session turn, with phase, token progress, live rate and
+    age; plus queue, frontend and connection load. Key s opens a session
+    detail view: per-session rates/ETA/context, queue internals, KV spill
+    and caches, and a history of finished turns.
   * memory: RAM budget by area, RAM-to-SSD sources (expert streams with live
     read rate, embeddings, KV spill, states), macOS swap and compression
 
@@ -23,6 +25,7 @@ Keys:
     q      quit
     r      refresh now
     p      pause / resume the view
+    s      session detail (rates, queue, KV spill, history)
     m      memory detail (RAM by area, RAM-to-SSD source)
     + / -  change poll interval
     h      toggle help
@@ -104,6 +107,43 @@ def fmt_rate(mbps):
     if mbps >= 10:
         return f"{mbps:.0f} MB/s"
     return f"{mbps:.1f} MB/s"
+
+
+def kv_bytes_per_token(status):
+    """KV bytes per token from the memory plan; None when unavailable."""
+    model = ((status.get("memory_plan") or {}).get("model") or {})
+    page_bytes = model.get("kv_page_bytes")
+    page_tokens = model.get("kv_page_tokens")
+    if page_bytes and page_tokens:
+        return page_bytes / page_tokens
+    return None
+
+
+def hist_percentile(hist, q):
+    """The bucket bound a cumulative histogram reaches at fraction q (seconds)."""
+    if not hist:
+        return None
+    buckets = hist.get("buckets") or {}
+    count = hist.get("count") or 0
+    if not count or not buckets:
+        return None
+    target = count * q
+    items = sorted((float(k), v) for k, v in buckets.items() if k != "+Inf")
+    for bound, cumulative in items:
+        if cumulative >= target:
+            return bound
+    return None
+
+
+def fmt_bound(bound):
+    """A histogram bound in seconds as human text."""
+    if bound is None:
+        return ">30m"
+    if bound < 1:
+        return f"{bound * 1000:.0f}ms"
+    if bound < 60:
+        return f"{bound:.1f}s"
+    return f"{bound / 60:.0f}m"
 
 
 def bar(frac, width):
@@ -280,7 +320,7 @@ class UI:
         self.base_url = base_url
         self.paused = False
         self.help = False
-        self.detail = False
+        self.view = None  # None | "memory" | "sessions"
         self.hist_decode = []
         self.hist_sessions = []
         self.last_ts = 0.0
@@ -291,6 +331,15 @@ class UI:
         self.rates = {}        # name -> MB/s
         self.rate_prev = {}    # name -> (bytes, ts)
         self.rate_ts = 0.0
+        # Per-session tracking: rates from token deltas between polls and a
+        # history of turns that finished while the tool was running.
+        self.instance_id = None
+        self.sess_prev = {}     # id -> {"gen", "proc", "ts", "req"}
+        self.sess_rates = {}    # id -> {"gen": tok/s, "proc": tok/s} (EMA)
+        self.sess_seen = {}     # id -> first poll timestamp
+        self.sess_done = []     # finished turns (newest last, max 50)
+        self.counters_prev = None
+        self.counters_delta = {}
 
     def set_interval(self, value):
         self.interval = max(0.3, min(10.0, value))
@@ -337,6 +386,87 @@ class UI:
             for name, value in current.items():
                 self.rate_prev[name] = (value, snap.ts)
             self.rate_ts = snap.ts
+        self.track_sessions(status, snap.ts)
+
+    def track_sessions(self, status, ts):
+        """Follow active requests: per-session rates from token deltas, and a
+        history of turns that finished between polls. Best effort: a turn is
+        only seen while the tool runs, durations carry poll jitter, and the
+        end status is correlated from the request counters (several turns
+        ending in one poll stay ambiguous)."""
+        instance_id = (status.get("instance") or {}).get("id")
+        if self.instance_id is not None and instance_id != self.instance_id:
+            # The server restarted: start the tracking over.
+            self.sess_prev.clear()
+            self.sess_rates.clear()
+            self.sess_seen.clear()
+            self.sess_done.clear()
+            self.counters_delta.clear()
+        self.instance_id = instance_id
+
+        active = status.get("active_requests") or []
+        current = {}
+        for req in active:
+            rid = req.get("id")
+            if rid is None:
+                continue
+            gen = req.get("generated_tokens") or 0
+            proc = req.get("prompt_processed") or 0
+            prev = self.sess_prev.get(rid)
+            if prev is not None and ts > prev["ts"]:
+                dt = ts - prev["ts"]
+                rates = self.sess_rates.setdefault(rid, {})
+                for metric, value in (("gen", gen), ("proc", proc)):
+                    if value >= prev[metric]:
+                        instant = (value - prev[metric]) / dt
+                        old = rates.get(metric)
+                        rates[metric] = (instant if old is None
+                                         else 0.6 * old + 0.4 * instant)
+            current[rid] = {"gen": gen, "proc": proc, "ts": ts, "req": req}
+            self.sess_seen.setdefault(rid, ts)
+
+        # Counter deltas: aggregate since tool start, and this poll's deltas
+        # (which classify the turns that vanished between polls).
+        reqs = status.get("requests") or {}
+        poll_delta = {}
+        if self.counters_prev is not None:
+            for key in ("completed", "cancelled", "timed_out", "failed"):
+                delta = (reqs.get(key) or 0) - (self.counters_prev.get(key) or 0)
+                poll_delta[key] = max(0, delta)
+                if delta > 0:
+                    self.counters_delta[key] = self.counters_delta.get(key, 0) + delta
+        self.counters_prev = reqs
+
+        if poll_delta.get("completed") and not any(
+                poll_delta.get(key) for key in ("cancelled", "timed_out", "failed")):
+            end_status = "completed"
+        elif poll_delta.get("cancelled"):
+            end_status = "cancelled"
+        elif poll_delta.get("failed"):
+            end_status = "failed"
+        elif poll_delta.get("timed_out"):
+            end_status = "timed out"
+        else:
+            end_status = "finished"
+
+        for rid, prev in self.sess_prev.items():
+            if rid not in current:
+                req = prev.get("req") or {}
+                start = self.sess_seen.pop(rid, prev["ts"])
+                self.sess_done.append({
+                    "id": rid,
+                    "duration": max(0.0, ts - start),
+                    "prompt": req.get("prompt_tokens") or 0,
+                    "generated": prev["gen"],
+                    "max_new": req.get("max_new_tokens") or 0,
+                    "end": end_status,
+                })
+                del self.sess_done[:-50]
+                self.sess_rates.pop(rid, None)
+        self.sess_prev = {
+            rid: {"gen": e["gen"], "proc": e["proc"], "ts": ts, "req": e["req"]}
+            for rid, e in current.items()
+        }
 
 
 # --------------------------------------------------------------------------
@@ -553,7 +683,7 @@ def draw_runtime(w, ui, snap):
     return lines
 
 
-def draw_sessions(w, snap):
+def draw_sessions(w, snap, ui):
     status = snap.status or {}
     active = status.get("active_requests") or []
     admission = status.get("admission") or {}
@@ -573,21 +703,24 @@ def draw_sessions(w, snap):
         lines.append([("no active sessions - server idle", "dim")])
         return lines
 
-    # Build columns (narrow terminals drop columns)
-    bar_w = 20
-    if w < 118:
-        bar_w = 14
-    if w < 96:
-        bar_w = 10
-    show_priority = w >= 88
-    show_kv = w >= 112
+    max_ctx = status.get("maximum_context_tokens") or 0
+
+    # Column budget: fixed columns first, then the most useful extras fit.
+    bar_w = 20 if w >= 130 else (14 if w >= 100 else 10)
+    base_w = 5 + 9 + 10 + (bar_w + 13) + (bar_w + 6) + 8
+    budget = w - base_w
+    show = {}
+    for name, width in (("toks", 7), ("ctx", 7), ("priority", 11), ("kv", 9)):
+        if budget >= width:
+            show[name] = True
+            budget -= width
 
     def hcell(text, width, right=False):
         text = text.rjust(width) if right else text.ljust(width)
         return (text + " ", "hdr")
 
     header = [hcell("ID", 4, True), hcell("PHASE", 8)]
-    if show_priority:
+    if show.get("priority"):
         header.append(hcell("PRIORITY", 10))
     header += [
         hcell("PROMPT", 9, True),
@@ -595,12 +728,16 @@ def draw_sessions(w, snap):
         hcell("PROGRESS", bar_w + 5),
         hcell("AGE", 7, True),
     ]
-    if show_kv:
+    if show.get("toks"):
+        header.append(hcell("TOK/S", 6, True))
+    if show.get("ctx"):
+        header.append(hcell("CTX%", 6, True))
+    if show.get("kv"):
         header.append(hcell("KV", 8))
     lines.append(header)
 
     for req in active:
-        rid = str(req.get("id", "?"))
+        rid = req.get("id", "?")
         phase = str(req.get("phase", "?"))
         prompt = human_tokens(req.get("prompt_tokens"))
         gen = req.get("generated_tokens") or 0
@@ -609,8 +746,8 @@ def draw_sessions(w, snap):
         age = human_dur((req.get("age_ms") or 0) / 1000.0)
         progress = f"{bar(frac, bar_w)} {frac * 100:3.0f}%"
         phase_attr = "ok" if phase == "decode" else "accent"
-        line = [(rid.rjust(4) + " ", "plain"), (phase.ljust(8) + " ", phase_attr)]
-        if show_priority:
+        line = [(str(rid).rjust(4) + " ", "plain"), (phase.ljust(8) + " ", phase_attr)]
+        if show.get("priority"):
             line.append((str(req.get("priority", "?")).ljust(10) + " ", "plain"))
         line.append((prompt.rjust(9) + " ", "plain"))
         line.append(
@@ -618,7 +755,16 @@ def draw_sessions(w, snap):
         )
         line.append((progress.ljust(bar_w + 5) + " ", "ok" if frac > 0 else "dim"))
         line.append((age.rjust(7) + " ", "plain"))
-        if show_kv:
+        if show.get("toks"):
+            rates = ui.sess_rates.get(rid) or {}
+            value = rates.get("gen") if phase == "decode" else rates.get("proc")
+            text = f"{value:.1f}" if value is not None and value >= 0.05 else "-"
+            line.append((text.rjust(6) + " ", "ok" if text != "-" else "dim"))
+        if show.get("ctx"):
+            used = (req.get("prompt_tokens") or 0) + gen
+            text = f"{used / max_ctx * 100:.1f}%" if max_ctx else "-"
+            line.append((text.rjust(6) + " ", "plain"))
+        if show.get("kv"):
             line.append((str(req.get("kv_mode", "")).ljust(8), "dim"))
         lines.append(line)
     return lines
@@ -786,7 +932,7 @@ def draw_footer(scr, ui, snap):
     updated = "-"
     if snap.ts:
         updated = datetime.fromtimestamp(snap.ts).strftime("%H:%M:%S")
-    left = " q quit · r refresh · p pause · m memory · +/- interval · h help "
+    left = " q quit · r refresh · p pause · s sessions · m memory · +/- interval · h help "
     right = f" update {updated} · interval {ui.interval:.1f}s "
     if ui.paused:
         right = " PAUSE " + right
@@ -1035,12 +1181,277 @@ def draw_memory_detail(scr, ui, snap, h, w):
     put(scr, h - 1, w - len(right), right, ATTRS["rev"], width=w)
 
 
+def session_sections(status, ui, w):
+    """The session detail view's sections as (title, lines)."""
+    sections = []
+    active = status.get("active_requests") or []
+    max_ctx = status.get("maximum_context_tokens") or 0
+    kv_per_token = kv_bytes_per_token(status)
+
+    # --- Active sessions ---
+    rows = []
+    total_rate = 0.0
+    total_used = 0
+    total_kv = 0
+    for req in active:
+        rates = ui.sess_rates.get(req.get("id")) or {}
+        gen = req.get("generated_tokens") or 0
+        used = (req.get("prompt_tokens") or 0) + gen
+        total_used += used
+        if kv_per_token:
+            total_kv += used * kv_per_token
+        if str(req.get("phase")) == "decode":
+            total_rate += rates.get("gen") or 0.0
+        else:
+            total_rate += rates.get("proc") or 0.0
+    rows.append([
+        ("Active ", "hdr"),
+        (str(len(active)), "ok" if active else "plain"),
+        (f" · {total_rate:.1f} tok/s total", "plain"),
+        (f" · context load {total_used / max_ctx * 100:.1f}%" if max_ctx else "", "plain"),
+        (f" · KV ~{human_bytes(total_kv)}" if kv_per_token else "", "plain"),
+    ])
+    if not active:
+        rows.append([("no active sessions - server idle", "dim")])
+    else:
+        bar_d = max(8, min(16, w - 92))
+        rows.append([
+            ("ID".rjust(4) + " ", "hdr"),
+            ("PHASE".ljust(8) + " ", "hdr"),
+            ("PROMPT".rjust(9) + " ", "hdr"),
+            ("PROC".rjust(4) + " ", "hdr"),
+            ("GEN/MAX".rjust(16) + " ", "hdr"),
+            ("PROGRESS".ljust(bar_d + 5) + " ", "hdr"),
+            ("TOK/S".rjust(6) + " ", "hdr"),
+            ("ETA".rjust(7) + " ", "hdr"),
+            ("CTX%".rjust(6) + " ", "hdr"),
+            ("AGE".rjust(7) + " ", "hdr"),
+            ("KV".rjust(9), "hdr"),
+        ])
+        for req in active:
+            rid = req.get("id", "?")
+            phase = str(req.get("phase", "?"))
+            prompt = req.get("prompt_tokens") or 0
+            proc = req.get("prompt_processed") or 0
+            gen = req.get("generated_tokens") or 0
+            max_new = req.get("max_new_tokens") or 0
+            frac = (gen / max_new) if max_new else 0.0
+            rates = ui.sess_rates.get(rid) or {}
+            rate = rates.get("gen") if phase == "decode" else rates.get("proc")
+            rate_text = f"{rate:.1f}" if rate is not None and rate >= 0.05 else "-"
+            eta = "-"
+            if phase == "decode" and rate and rate > 0.1 and max_new > gen:
+                eta = human_dur((max_new - gen) / rate)
+            used = prompt + gen
+            proc_text = f"{proc / prompt * 100:3.0f}%" if prompt else "  -"
+            kv_text = (human_bytes(used * kv_per_token) if kv_per_token
+                       else str(req.get("kv_mode", "-")))
+            phase_attr = "ok" if phase == "decode" else "accent"
+            rows.append([
+                (str(rid).rjust(4) + " ", "plain"),
+                (phase.ljust(8) + " ", phase_attr),
+                (human_tokens(prompt).rjust(9) + " ", "plain"),
+                (proc_text.rjust(4) + " ", "dim"),
+                (f"{human_tokens(gen)}/{human_tokens(max_new)}".rjust(16) + " ", "plain"),
+                ((f"{bar(frac, bar_d)} {frac * 100:3.0f}%").ljust(bar_d + 5) + " ",
+                 "ok" if frac > 0 else "dim"),
+                (rate_text.rjust(6) + " ", "ok" if rate_text != "-" else "dim"),
+                (eta.rjust(7) + " ", "plain"),
+                ((f"{used / max_ctx * 100:.1f}%" if max_ctx else "-").rjust(6) + " ", "plain"),
+                (human_dur((req.get("age_ms") or 0) / 1000.0).rjust(7) + " ", "plain"),
+                (kv_text.rjust(9), "dim"),
+            ])
+        rows.append([
+            ("TOK/S shows the generation rate; during prefill it shows the prompt rate.",
+             "dim"),
+        ])
+    sections.append(("ACTIVE SESSIONS", rows))
+
+    # --- History ---
+    delta = ui.counters_delta
+    done = ui.sess_done
+    rows = [[
+        ("Since tool start ", "hdr"),
+        (f"{delta.get('completed', 0)} completed", "ok"),
+        (f" · {delta.get('cancelled', 0)} cancelled", "plain"),
+        (f" · {delta.get('failed', 0)} failed", "err" if delta.get("failed") else "dim"),
+        (f" · {delta.get('timed_out', 0)} timed out", "dim"),
+    ]]
+    if done:
+        rows.append([
+            ("ID".rjust(4) + " ", "hdr"),
+            ("DURATION".ljust(8) + " ", "hdr"),
+            ("PROMPT".rjust(9) + " ", "hdr"),
+            ("GENERATED/MAX".rjust(16) + " ", "hdr"),
+            ("STATUS", "hdr"),
+        ])
+        for entry in reversed(done[-8:]):
+            end = entry["end"]
+            end_attr = {"completed": "ok", "cancelled": "warn",
+                        "timed out": "warn", "failed": "err"}.get(end, "dim")
+            rows.append([
+                (str(entry["id"]).rjust(4) + " ", "plain"),
+                (human_dur(entry["duration"]).ljust(8) + " ", "plain"),
+                (human_tokens(entry["prompt"]).rjust(9) + " ", "plain"),
+                (f"{human_tokens(entry['generated'])}/{human_tokens(entry['max_new'])}"
+                 .rjust(16) + " ", "plain"),
+                (end, end_attr),
+            ])
+        rows.append([("(durations tracked between polls - approx. +/- 1 interval)", "dim")])
+    else:
+        rows.append([(("no finished sessions yet - turns that end while the tool "
+                       "runs appear here"), "dim")])
+    sections.append(("HISTORY", rows))
+
+    # --- Queue & scheduler ---
+    scheduler = status.get("scheduler") or {}
+    admission = status.get("admission") or {}
+    latency = status.get("latency") or {}
+    widths = scheduler.get("decode_batches_by_width") or {}
+    widths_text = " ".join(f"{k} {human_tokens(v)}" for k, v in sorted(widths.items()))
+    rows = [[
+        ("Scheduler ", "hdr"),
+        (f"queued {scheduler.get('queued', '-')}", "plain"),
+        (f" · waiting resources {scheduler.get('waiting_resources', '-')}", "dim"),
+        (f" · prefix {scheduler.get('waiting_prefix', '-')}", "dim"),
+        (f" · mask {scheduler.get('waiting_mask', '-')}", "dim"),
+        (f" · terminal {scheduler.get('terminal', '-')}", "dim"),
+    ]]
+    rows.append([
+        ("             ", "plain"),
+        ((f"prefilling {scheduler.get('prefilling', '-')} · "
+          f"decoding {scheduler.get('decoding', '-')}"), "plain"),
+        ((f" · prefill batches {human_tokens(scheduler.get('prefill_batches', '-'))} "
+         f"({human_tokens(scheduler.get('prefill_rows', '-'))} rows)"), "dim"),
+        (f" · decode batches {human_tokens(scheduler.get('decode_batches', '-'))}"
+         + (f" [{widths_text}]" if widths_text else ""), "dim"),
+    ])
+    rows.append([
+        ("Admission ", "hdr"),
+        (f"waiting {admission.get('waiting', '-')}", "plain"),
+        (f" (memory {admission.get('waiting_memory', '-')}", "dim"),
+        (f" · concurrency {admission.get('waiting_concurrency', '-')})", "dim"),
+        (f" · oldest wait {fmt_ms(admission.get('oldest_wait_ms'))}", "dim"),
+        (f" · stalled {fmt_ms(admission.get('stalled_wait_ms'))}", "dim"),
+    ])
+    native_queue = latency.get("native_queue") or {}
+    rows.append([
+        ("Engine queue ", "hdr"),
+        ((f"p50 ≤{fmt_bound(hist_percentile(native_queue, 0.5))}"
+         f" · p95 ≤{fmt_bound(hist_percentile(native_queue, 0.95))}"), "plain"),
+        (f" (cumulative {human_tokens(native_queue.get('count', '-'))} requests)", "dim"),
+    ])
+    causes = scheduler.get("prefill_unit_causes") or {}
+    cause_text = " · ".join(
+        f"{name} {human_tokens((cause or {}).get('lanes'))} lanes"
+        for name, cause in sorted(causes.items()) if (cause or {}).get("lanes")
+    )
+    if cause_text:
+        rows.append([("Prefill causes ", "hdr"), (cause_text, "dim")])
+    sections.append(("QUEUE & SCHEDULER", rows))
+
+    # --- KV spill & caches ---
+    spill = status.get("kv_spill") or {}
+    spill_req = spill.get("requests") or {}
+    spill_pages = spill.get("pages") or {}
+    write_through = spill.get("write_through") or {}
+    refused = spill_req.get("refused") or {}
+    cache = status.get("cache") or {}
+    tok_cache = status.get("tokenizer_cache") or {}
+    draft = status.get("draft_context") or {}
+    state = status.get("state") or {}
+    rows = [[
+        ("Requests ", "hdr"),
+        (f"{human_tokens(spill_req.get('resident', '-'))} resident", "ok"),
+        (f" · {human_tokens(spill_req.get('spill', '-'))} spilled",
+         "warn" if spill_req.get("spill") else "dim"),
+        (f" · {human_tokens(spill_req.get('converted', '-'))} converted", "dim"),
+        (f" · refused quota {human_tokens(refused.get('quota', '-'))}", "dim"),
+        (f" · waiting quota {human_tokens(spill_req.get('waiting_quota', '-'))}", "dim"),
+    ]]
+    rows.append([
+        ("Pages ", "hdr"),
+        ((f"{human_tokens(spill_pages.get('spilled', '-'))} spilled "
+         f"({human_bytes(spill_pages.get('spilled_bytes'))})"), "plain"),
+        ((f" · write-through {human_tokens(write_through.get('pages', '-'))} "
+          f"({human_bytes(write_through.get('bytes'))}, "
+          f"in flight {write_through.get('in_flight', '-')})"), "dim"),
+        (f" · moves {human_tokens(spill.get('spill_moves', '-'))}", "dim"),
+        (f" · unspills {human_tokens(spill.get('unspills', '-'))}", "dim"),
+    ])
+    rows.append([
+        ("Prefix cache ", "hdr"),
+        (f"{(cache.get('hit_rate') or 0) * 100:.1f}% blocks", "plain"),
+        (f" · {(cache.get('token_hit_rate') or 0) * 100:.1f}% tokens", "plain"),
+        ((f" · {human_tokens(cache.get('hits', '-'))} hits · "
+         f"{human_tokens(cache.get('cold_misses', '-'))} cold misses"), "dim"),
+        ((f" · {human_tokens(cache.get('reused_tokens', '-'))} reused · "
+         f"{human_tokens(cache.get('deduplicated_kv_tokens', '-'))} deduplicated"), "dim"),
+    ])
+    rows.append([
+        ("Tokenizer cache ", "hdr"),
+        ((f"{human_tokens(tok_cache.get('entries', '-'))} entries "
+         f"({human_bytes(tok_cache.get('bytes'))})"), "plain"),
+        ((f" · {human_tokens(tok_cache.get('hits', '-'))} hits · "
+         f"{human_tokens(tok_cache.get('misses', '-'))} misses"), "dim"),
+        (f" · {human_tokens(tok_cache.get('reused_tokens', '-'))} tokens reused", "dim"),
+    ])
+    rows.append([
+        ("Draft context ", "hdr"),
+        (f"{human_tokens(draft.get('avoided_rows', '-'))} rows avoided", "plain"),
+        (f" · {human_tokens(draft.get('materialization_rows', '-'))} materialized", "dim"),
+        (f" · {human_tokens(draft.get('resets', '-'))} resets", "dim"),
+        ("   State ", "hdr"),
+        ((f"{human_tokens(state.get('entries', '-'))} entries · "
+         f"{state.get('in_use', '-')} in use · {state.get('active_lanes', '-')} lanes"), "dim"),
+    ])
+    sections.append(("KV SPILL & CACHE", rows))
+    return sections
+
+
+def draw_sessions_detail(scr, ui, snap, h, w):
+    right = datetime.now().strftime("%H:%M:%S") + " "
+    put(scr, 0, 0, " " * w, ATTRS["rev"], width=w)
+    put(scr, 0, 0, " SPLASH-TOP · SESSION DETAIL ", ATTRS["rev"], width=w)
+    put(scr, 0, w - len(right), right, ATTRS["rev"], width=w)
+
+    status = snap.status
+    if not status:
+        put(scr, 2, 1, "No data - server unreachable.", ATTRS["err"], width=w - 2)
+        if snap.error:
+            put(scr, 3, 1, snap.error, ATTRS["dim"], width=w - 2)
+    else:
+        y = 1
+        skipped = []
+        for title, rows in session_sections(status, ui, w):
+            if y + len(rows) + 1 > h - 1:
+                skipped.append(title)
+                continue
+            put(scr, y, 0, f"┌─ {title} " + "─" * max(0, w - len(title) - 5) + "┐",
+                ATTRS["accent"], width=w)
+            y += 1
+            for row in rows:
+                put_segs(scr, y, 1, row, w)
+                y += 1
+        if skipped and y < h - 1:
+            put(scr, y, 1, "... hidden (terminal too small): " + ", ".join(skipped),
+                ATTRS["dim"], width=w - 2)
+
+    updated = datetime.fromtimestamp(snap.ts).strftime("%H:%M:%S") if snap.ts else "-"
+    left = " s/Esc back · q quit · r refresh "
+    right = f" update {updated} "
+    put(scr, h - 1, 0, " " * w, ATTRS["rev"], width=w)
+    put(scr, h - 1, 0, left, ATTRS["rev"], width=w)
+    put(scr, h - 1, w - len(right), right, ATTRS["rev"], width=w)
+
+
 HELP_TEXT = [
     ("KEYS", "hdr"),
     ("", "plain"),
     ("  q         quit", "plain"),
     ("  r         refresh now", "plain"),
     ("  p         pause / resume the view", "plain"),
+    ("  s         session detail: rates, queue, KV spill, history", "plain"),
     ("  m         memory detail: RAM by area, RAM-to-SSD source", "plain"),
     ("  + / -     change poll interval (0.3-10 s)", "plain"),
     ("  h         close this help", "plain"),
@@ -1050,6 +1461,7 @@ HELP_TEXT = [
     ("  Sessions = running inference requests of the connected agents", "plain"),
     ("  (claude, opencode, codex, hermes, pi). The server keeps no session", "plain"),
     ("  names of its own: every active request is one turn.", "plain"),
+    ("  Sessions are anonymous to the server: no agent identification.", "plain"),
     ("", "plain"),
     ("  Data source: GET /status of the Splash server.", "plain"),
 ]
@@ -1085,8 +1497,12 @@ def draw(scr, ui):
         return
     snap = ui.frozen or ui.fetcher.latest()
 
-    if ui.detail:
+    if ui.view == "memory":
         draw_memory_detail(scr, ui, snap, h, w)
+        scr.refresh()
+        return
+    if ui.view == "sessions":
+        draw_sessions_detail(scr, ui, snap, h, w)
         scr.refresh()
         return
 
@@ -1095,7 +1511,7 @@ def draw(scr, ui):
     panels = [
         panel("RUNTIME", 2, draw_runtime(w, ui, snap)),
         panel(f"SESSIONS ({len((snap.status or {}).get('active_requests') or [])} active)",
-              1, draw_sessions(w, snap)),
+              1, draw_sessions(w, snap, ui)),
         panel("QUEUE & CONNECTIONS", 3, draw_queue(snap)),
         panel("MEMORY & CACHE", 4, draw_memory(ui, snap)),
     ]
@@ -1153,9 +1569,11 @@ def run(scr, fetcher):
         elif ch == ord("h"):
             ui.help = not ui.help
         elif ch == ord("m"):
-            ui.detail = not ui.detail
-        elif ui.detail and ch == 27:  # Esc (byte 27 in Python's curses)
-            ui.detail = False
+            ui.view = None if ui.view == "memory" else "memory"
+        elif ch == ord("s"):
+            ui.view = None if ui.view == "sessions" else "sessions"
+        elif ui.view and ch == 27:  # Esc (byte 27 in Python's curses)
+            ui.view = None
 
         snap = fetcher.latest()
         if ui.paused:

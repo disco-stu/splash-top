@@ -19,12 +19,17 @@ With `--url http://host:port` it also works against remote servers.
 - **Runtime**: decode/prefill tok/s (current + average), draft acceptance,
   TTFT/ITL (p50/p95), prefix cache, sparkline history
 - **Sessions**: running inference requests of the connected agents
-  (claude, opencode, codex, hermes, pi) with phase, token progress and age
+  (claude, opencode, codex, hermes, pi) with phase, token progress, live
+  per-session rate, context usage and age
 - **Queue**: frontend, connection and admission load, scheduler, transport
   and request counters
 - **Memory**: RAM budget by area (governor accounts), RAM-to-SSD sources
   (MoE expert streams with live read rate, embeddings, KV spill, states),
   macOS swap, compressed memory, available RAM
+- **Session detail (`s`)**: per-session rates/ETA/KV estimate, scheduler and
+  queue internals (waiting reasons, engine-queue latency), KV spill and
+  prefix/tokenizer caches, and a history of turns finished while running
+- **Memory detail (`m`)**: RAM budget table, RAM-to-SSD sources, host values
 
 ## Keys
 
@@ -33,6 +38,7 @@ With `--url http://host:port` it also works against remote servers.
 | `q`    | quit                                             |
 | `r`    | refresh now                                      |
 | `p`    | pause / resume the view                          |
+| `s`    | session detail (rates, queue, KV spill, history) |
 | `m`    | memory detail (RAM budget, RAM-to-SSD, host)     |
 | `+`/`-`| change poll interval (0.3-10 s)                  |
 | `h`    | toggle help                                      |
