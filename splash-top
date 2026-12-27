@@ -165,6 +165,27 @@ def sparkline(values, width):
     return "".join(out)
 
 
+def table_widths(headers, rows):
+    """Content-based column widths: the wider of header and cell text."""
+    return [max([len(h)] + [len(r[i][0]) for r in rows]) for i, h in enumerate(headers)]
+
+
+def pad_table(headers, rows, widths, aligns):
+    """Render a header line plus data lines, cells padded to `widths`.
+
+    `aligns` holds one "l"/"r" per column. Returns segment lists ready
+    for put_segs()."""
+    def pad(text, attr, width, align):
+        return ((text.rjust(width) if align == "r" else text.ljust(width)) + " ", attr)
+
+    lines = [[pad(h, "hdr", w, a)
+              for h, w, a in zip(headers, widths, aligns, strict=False)]]
+    for row in rows:
+        lines.append([pad(c[0], c[1], w, a)
+                      for c, w, a in zip(row, widths, aligns, strict=False)])
+    return lines
+
+
 # --------------------------------------------------------------------------
 # Server discovery (serve record, API key)
 # --------------------------------------------------------------------------
@@ -521,7 +542,10 @@ def put(scr, y, x, text, attr=0, width=None):
         width = min(width, max_w - x)
         if width <= 0 or not text:
             return
-        scr.addstr(y, x, text[:width], attr)
+        if len(text) > width:
+            # Mark clipping so truncated lines are recognisable.
+            text = "…" if width == 1 else text[:width - 1] + "…"
+        scr.addstr(y, x, text, attr)
     except curses.error:
         pass
 
@@ -571,30 +595,25 @@ def draw_header(scr, y, w, snap, base_url):
     status = snap.status or {}
     instance = status.get("instance") or {}
     model = instance.get("model") or "-"
-    put_segs(scr, y, 1, [
-        ("● ", color),
-        (state + "  ", color),
-        (model, "plain"),
-    ], w)
-    y += 1
-
-    bits = [base_url]
-    host = instance.get("host")
-    port = instance.get("port")
-    if host is not None and port is not None:
-        bits.append(f"listening on {host}:{port}")
-    if instance.get("pid"):
-        bits.append(f"PID {instance['pid']}")
+    # One compact info line: the state lives in the title bar, so this
+    # carries model plus the facts worth keeping (rest clips first when
+    # the terminal is narrow - put() marks that with an ellipsis).
+    rest = [base_url]
     started = instance.get("started_at")
     if started:
-        bits.append(f"up {human_dur(time.time() - started)}")
-        bits.append("started " + datetime.fromtimestamp(started).strftime("%H:%M:%S"))
+        rest.append(f"up {human_dur(time.time() - started)}")
+    if instance.get("pid"):
+        rest.append(f"PID {instance['pid']}")
     schema = status.get("schema_version")
     if schema is not None:
-        bits.append(f"schema {schema}")
+        rest.append(f"schema {schema}")
     if snap.key_source == "auto":
-        bits.append("key auto")
-    put(scr, y, 1, " · ".join(bits), ATTRS["dim"], width=w - 1)
+        rest.append("key auto")
+    put_segs(scr, y, 1, [
+        ("● ", color),
+        (model, "plain"),
+        ("  ·  " + " · ".join(rest), "dim"),
+    ], w)
     y += 1
 
     if snap.kind == "auth":
@@ -625,22 +644,22 @@ def draw_runtime(w, ui, snap):
     pre_now = prefill_batch.get("tokens_per_second") if prefill_batch.get("valid") else None
 
     lines = []
-    segs = [("Decode ", "hdr"),
-            (f"{dec_now:.1f}" if dec_now is not None else "-", "ok"),
-            (" tok/s", "plain")]
-    if metrics.get("decode_tokens_per_second") is not None:
-        segs += [("  (avg ", "dim"),
-                 (f"{metrics['decode_tokens_per_second']:.1f}", "dim"),
-                 (")", "dim")]
+
+    def tok_line(label, value, avg, attr, extra=()):
+        segs = [(label.ljust(7) + " ", "hdr"),
+                (f"{value:6.1f}" if value is not None else "     -", attr),
+                (" tok/s", "plain")]
+        if avg is not None:
+            segs += [("  (avg ", "dim"), (f"{avg:.1f}", "dim"), (")", "dim")]
+        return segs + list(extra)
+
+    batch = []
     if decode_batch.get("valid") and decode_batch.get("width"):
-        segs += [("   batch width ", "dim"), (str(decode_batch["width"]), "plain")]
-    segs += [("    Prefill ", "hdr"),
-             (f"{pre_now:.1f}" if pre_now is not None else "-", "accent"),
-             (" tok/s", "plain")]
-    if metrics.get("prefill_tokens_per_second") is not None:
-        segs += [("  (avg ", "dim"),
-                 (f"{metrics['prefill_tokens_per_second']:.1f}", "dim"), (")", "dim")]
-    lines.append(segs)
+        batch = [("   batch width ", "dim"), (str(decode_batch["width"]), "plain")]
+    lines.append(tok_line("Decode", dec_now,
+                          metrics.get("decode_tokens_per_second"), "ok", batch))
+    lines.append(tok_line("Prefill", pre_now,
+                          metrics.get("prefill_tokens_per_second"), "accent"))
 
     drafted = metrics.get("drafted_tokens")
     accepted = metrics.get("accepted_draft_tokens")
@@ -704,69 +723,53 @@ def draw_sessions(w, snap, ui):
         return lines
 
     max_ctx = status.get("maximum_context_tokens") or 0
-
-    # Column budget: fixed columns first, then the most useful extras fit.
     bar_w = 20 if w >= 130 else (14 if w >= 100 else 10)
-    base_w = 5 + 9 + 10 + (bar_w + 13) + (bar_w + 6) + 8
-    budget = w - base_w
-    show = {}
-    for name, width in (("toks", 7), ("ctx", 7), ("priority", 11), ("kv", 9)):
-        if budget >= width:
-            show[name] = True
-            budget -= width
 
-    def hcell(text, width, right=False):
-        text = text.rjust(width) if right else text.ljust(width)
-        return (text + " ", "hdr")
-
-    header = [hcell("ID", 4, True), hcell("PHASE", 8)]
-    if show.get("priority"):
-        header.append(hcell("PRIORITY", 10))
-    header += [
-        hcell("PROMPT", 9, True),
-        hcell("GENERATED/MAX", bar_w + 12, True),
-        hcell("PROGRESS", bar_w + 5),
-        hcell("AGE", 7, True),
-    ]
-    if show.get("toks"):
-        header.append(hcell("TOK/S", 6, True))
-    if show.get("ctx"):
-        header.append(hcell("CTX%", 6, True))
-    if show.get("kv"):
-        header.append(hcell("KV", 8))
-    lines.append(header)
-
+    # All candidate columns as cells; the optional ones (TOK/S, CTX%,
+    # PRIORITY, KV) drop out when they do not fit the terminal width.
+    # Column widths follow the content, so no wide gaps between columns.
+    headers = ["ID", "PHASE", "PRIORITY", "PROMPT", "GEN/MAX", "PROGRESS",
+               "AGE", "TOK/S", "CTX%", "KV"]
+    aligns = ["r", "l", "l", "r", "r", "l", "r", "r", "r", "l"]
+    rows = []
     for req in active:
         rid = req.get("id", "?")
         phase = str(req.get("phase", "?"))
-        prompt = human_tokens(req.get("prompt_tokens"))
         gen = req.get("generated_tokens") or 0
         max_new = req.get("max_new_tokens") or 0
         frac = (gen / max_new) if max_new else 0.0
-        age = human_dur((req.get("age_ms") or 0) / 1000.0)
-        progress = f"{bar(frac, bar_w)} {frac * 100:3.0f}%"
-        phase_attr = "ok" if phase == "decode" else "accent"
-        line = [(str(rid).rjust(4) + " ", "plain"), (phase.ljust(8) + " ", phase_attr)]
-        if show.get("priority"):
-            line.append((str(req.get("priority", "?")).ljust(10) + " ", "plain"))
-        line.append((prompt.rjust(9) + " ", "plain"))
-        line.append(
-            (f"{human_tokens(gen)}/{human_tokens(max_new)}".rjust(bar_w + 12) + " ", "plain")
-        )
-        line.append((progress.ljust(bar_w + 5) + " ", "ok" if frac > 0 else "dim"))
-        line.append((age.rjust(7) + " ", "plain"))
-        if show.get("toks"):
-            rates = ui.sess_rates.get(rid) or {}
-            value = rates.get("gen") if phase == "decode" else rates.get("proc")
-            text = f"{value:.1f}" if value is not None and value >= 0.05 else "-"
-            line.append((text.rjust(6) + " ", "ok" if text != "-" else "dim"))
-        if show.get("ctx"):
-            used = (req.get("prompt_tokens") or 0) + gen
-            text = f"{used / max_ctx * 100:.1f}%" if max_ctx else "-"
-            line.append((text.rjust(6) + " ", "plain"))
-        if show.get("kv"):
-            line.append((str(req.get("kv_mode", "")).ljust(8), "dim"))
-        lines.append(line)
+        rates = ui.sess_rates.get(rid) or {}
+        value = rates.get("gen") if phase == "decode" else rates.get("proc")
+        rate_text = f"{value:.1f}" if value is not None and value >= 0.05 else "-"
+        used = (req.get("prompt_tokens") or 0) + gen
+        rows.append([
+            (str(rid), "plain"),
+            (phase, "ok" if phase == "decode" else "accent"),
+            (str(req.get("priority", "?")), "plain"),
+            (human_tokens(req.get("prompt_tokens")), "plain"),
+            (f"{human_tokens(gen)}/{human_tokens(max_new)}", "plain"),
+            (f"{bar(frac, bar_w)} {frac * 100:3.0f}%", "ok" if frac > 0 else "dim"),
+            (human_dur((req.get("age_ms") or 0) / 1000.0), "plain"),
+            (rate_text, "ok" if rate_text != "-" else "dim"),
+            (f"{used / max_ctx * 100:.1f}%" if max_ctx else "-", "plain"),
+            (str(req.get("kv_mode", "")), "dim"),
+        ])
+
+    # Fixed columns first, then optional ones fit into the remaining width
+    # (the -1 is the left indent put_segs() starts with).
+    widths = table_widths(headers, rows)
+    keep = [True] * len(headers)
+    budget = w - 1 - sum(widths[i] + 1 for i in (0, 1, 3, 4, 5, 6))
+    for i in (7, 8, 2, 9):  # TOK/S, CTX%, PRIORITY, KV - in drop order
+        if budget >= widths[i] + 1:
+            budget -= widths[i] + 1
+        else:
+            keep[i] = False
+    cols = [i for i in range(len(headers)) if keep[i]]
+    lines += pad_table([headers[i] for i in cols],
+                       [[r[i] for i in cols] for r in rows],
+                       [widths[i] for i in cols],
+                       [aligns[i] for i in cols])
     return lines
 
 
@@ -998,9 +1001,14 @@ def memory_sections(status, snap, ui, w):
             (" " + "Limit".rjust(9) + "  ", "hdr"),
             ("Share of budget", "hdr"),
         ])
+        empty = []
         for acc in accounts:
             cur = acc.get("current_bytes") or 0
             cap = acc.get("cap_bytes") or 0
+            if not cur and not cap:
+                # Unused areas are noise in the table; name them in one line.
+                empty.append(str(acc.get("name", "?")))
+                continue
             pct = (cur / limit * 100) if limit else 0.0
             rows.append([
                 (str(acc.get("name", "?")).ljust(name_w), "plain" if cur else "dim"),
@@ -1009,6 +1017,8 @@ def memory_sections(status, snap, ui, w):
                 (" " + bar(pct / 100, row_bar_w), "accent" if cur else "dim"),
                 (f" {pct:3.0f}%", "plain" if cur else "dim"),
             ])
+        if empty:
+            rows.append([(f"{len(empty)} empty accounts: " + ", ".join(empty), "dim")])
     denied = governor.get("denied_reservations")
     if denied is not None:
         rows.append([
@@ -1181,15 +1191,125 @@ def draw_memory_detail(scr, ui, snap, h, w):
     put(scr, h - 1, w - len(right), right, ATTRS["rev"], width=w)
 
 
-def session_sections(status, ui, w):
-    """The session detail view's sections as (title, lines)."""
-    sections = []
+def session_sections(status, ui, w, h):
+    """The session detail view's sections as (title, lines).
+
+    Built in dependency order - the history list needs to know how much
+    space the other sections leave - and returned in display order."""
     active = status.get("active_requests") or []
     max_ctx = status.get("maximum_context_tokens") or 0
     kv_per_token = kv_bytes_per_token(status)
 
+    # --- Queue & scheduler ---
+    scheduler = status.get("scheduler") or {}
+    admission = status.get("admission") or {}
+    latency = status.get("latency") or {}
+    batch_widths = scheduler.get("decode_batches_by_width") or {}
+    widths_text = " ".join(f"{k} {human_tokens(v)}"
+                           for k, v in sorted(batch_widths.items()))
+    queue_rows = [[
+        ("Scheduler ", "hdr"),
+        (f"queued {scheduler.get('queued', '-')}", "plain"),
+        (f" · waiting resources {scheduler.get('waiting_resources', '-')}", "dim"),
+        (f" · prefix {scheduler.get('waiting_prefix', '-')}", "dim"),
+        (f" · mask {scheduler.get('waiting_mask', '-')}", "dim"),
+        (f" · terminal {scheduler.get('terminal', '-')}", "dim"),
+    ]]
+    row = [
+        ("             ", "plain"),
+        ((f"prefilling {scheduler.get('prefilling', '-')} · "
+          f"decoding {scheduler.get('decoding', '-')}"), "plain"),
+        ((f" · prefill batches {human_tokens(scheduler.get('prefill_batches', '-'))} "
+          f"({human_tokens(scheduler.get('prefill_rows', '-'))} rows)"), "dim"),
+    ]
+    # The batch-width breakdown is the first thing to go on narrow terminals.
+    batches = f" · decode batches {human_tokens(scheduler.get('decode_batches', '-'))}"
+    if (widths_text and sum(len(t) for t, _ in row) + len(batches)
+            + len(widths_text) + 3 <= w):
+        batches += f" [{widths_text}]"
+    row.append((batches, "dim"))
+    queue_rows.append(row)
+    queue_rows.append([
+        ("Admission ", "hdr"),
+        (f"waiting {admission.get('waiting', '-')}", "plain"),
+        (f" (memory {admission.get('waiting_memory', '-')}", "dim"),
+        (f" · concurrency {admission.get('waiting_concurrency', '-')})", "dim"),
+        (f" · oldest wait {fmt_ms(admission.get('oldest_wait_ms'))}", "dim"),
+        (f" · stalled {fmt_ms(admission.get('stalled_wait_ms'))}", "dim"),
+    ])
+    native_queue = latency.get("native_queue") or {}
+    queue_rows.append([
+        ("Engine queue ", "hdr"),
+        ((f"p50 ≤{fmt_bound(hist_percentile(native_queue, 0.5))}"
+          f" · p95 ≤{fmt_bound(hist_percentile(native_queue, 0.95))}"), "plain"),
+        (f" (cumulative {human_tokens(native_queue.get('count', '-'))} requests)", "dim"),
+    ])
+    causes = scheduler.get("prefill_unit_causes") or {}
+    cause_text = " · ".join(
+        f"{name} {human_tokens((cause or {}).get('lanes'))} lanes"
+        for name, cause in sorted(causes.items()) if (cause or {}).get("lanes")
+    )
+    if cause_text:
+        queue_rows.append([("Prefill causes ", "hdr"), (cause_text, "dim")])
+
+    # --- KV spill & caches ---
+    spill = status.get("kv_spill") or {}
+    spill_req = spill.get("requests") or {}
+    spill_pages = spill.get("pages") or {}
+    write_through = spill.get("write_through") or {}
+    refused = spill_req.get("refused") or {}
+    cache = status.get("cache") or {}
+    tok_cache = status.get("tokenizer_cache") or {}
+    draft = status.get("draft_context") or {}
+    state = status.get("state") or {}
+    kv_rows = [[
+        ("Requests ", "hdr"),
+        (f"{human_tokens(spill_req.get('resident', '-'))} resident", "ok"),
+        (f" · {human_tokens(spill_req.get('spill', '-'))} spilled",
+         "warn" if spill_req.get("spill") else "dim"),
+        (f" · {human_tokens(spill_req.get('converted', '-'))} converted", "dim"),
+        (f" · refused quota {human_tokens(refused.get('quota', '-'))}", "dim"),
+        (f" · waiting quota {human_tokens(spill_req.get('waiting_quota', '-'))}", "dim"),
+    ]]
+    kv_rows.append([
+        ("Pages ", "hdr"),
+        ((f"{human_tokens(spill_pages.get('spilled', '-'))} spilled "
+          f"({human_bytes(spill_pages.get('spilled_bytes'))})"), "plain"),
+        ((f" · write-through {human_tokens(write_through.get('pages', '-'))} "
+          f"({human_bytes(write_through.get('bytes'))}, "
+          f"in flight {write_through.get('in_flight', '-')})"), "dim"),
+        (f" · moves {human_tokens(spill.get('spill_moves', '-'))}", "dim"),
+        (f" · unspills {human_tokens(spill.get('unspills', '-'))}", "dim"),
+    ])
+    kv_rows.append([
+        ("Prefix cache ", "hdr"),
+        (f"{(cache.get('hit_rate') or 0) * 100:.1f}% blocks", "plain"),
+        (f" · {(cache.get('token_hit_rate') or 0) * 100:.1f}% tokens", "plain"),
+        ((f" · {human_tokens(cache.get('hits', '-'))} hits · "
+          f"{human_tokens(cache.get('cold_misses', '-'))} cold misses"), "dim"),
+        ((f" · {human_tokens(cache.get('reused_tokens', '-'))} reused · "
+          f"{human_tokens(cache.get('deduplicated_kv_tokens', '-'))} deduplicated"), "dim"),
+    ])
+    kv_rows.append([
+        ("Tokenizer cache ", "hdr"),
+        ((f"{human_tokens(tok_cache.get('entries', '-'))} entries "
+          f"({human_bytes(tok_cache.get('bytes'))})"), "plain"),
+        ((f" · {human_tokens(tok_cache.get('hits', '-'))} hits · "
+          f"{human_tokens(tok_cache.get('misses', '-'))} misses"), "dim"),
+        (f" · {human_tokens(tok_cache.get('reused_tokens', '-'))} tokens reused", "dim"),
+    ])
+    kv_rows.append([
+        ("Draft context ", "hdr"),
+        (f"{human_tokens(draft.get('avoided_rows', '-'))} rows avoided", "plain"),
+        (f" · {human_tokens(draft.get('materialization_rows', '-'))} materialized", "dim"),
+        (f" · {human_tokens(draft.get('resets', '-'))} resets", "dim"),
+        ("   State ", "hdr"),
+        ((f"{human_tokens(state.get('entries', '-'))} entries · "
+          f"{state.get('in_use', '-')} in use · {state.get('active_lanes', '-')} lanes"), "dim"),
+    ])
+
     # --- Active sessions ---
-    rows = []
+    active_rows = []
     total_rate = 0.0
     total_used = 0
     total_kv = 0
@@ -1204,7 +1324,7 @@ def session_sections(status, ui, w):
             total_rate += rates.get("gen") or 0.0
         else:
             total_rate += rates.get("proc") or 0.0
-    rows.append([
+    active_rows.append([
         ("Active ", "hdr"),
         (str(len(active)), "ok" if active else "plain"),
         (f" · {total_rate:.1f} tok/s total", "plain"),
@@ -1212,201 +1332,105 @@ def session_sections(status, ui, w):
         (f" · KV ~{human_bytes(total_kv)}" if kv_per_token else "", "plain"),
     ])
     if not active:
-        rows.append([("no active sessions - server idle", "dim")])
+        active_rows.append([("no active sessions - server idle", "dim")])
     else:
-        bar_d = max(8, min(16, w - 92))
-        rows.append([
-            ("ID".rjust(4) + " ", "hdr"),
-            ("PHASE".ljust(8) + " ", "hdr"),
-            ("PROMPT".rjust(9) + " ", "hdr"),
-            ("PROC".rjust(4) + " ", "hdr"),
-            ("GEN/MAX".rjust(16) + " ", "hdr"),
-            ("PROGRESS".ljust(bar_d + 5) + " ", "hdr"),
-            ("TOK/S".rjust(6) + " ", "hdr"),
-            ("ETA".rjust(7) + " ", "hdr"),
-            ("CTX%".rjust(6) + " ", "hdr"),
-            ("AGE".rjust(7) + " ", "hdr"),
-            ("KV".rjust(9), "hdr"),
-        ])
-        for req in active:
-            rid = req.get("id", "?")
-            phase = str(req.get("phase", "?"))
-            prompt = req.get("prompt_tokens") or 0
-            proc = req.get("prompt_processed") or 0
-            gen = req.get("generated_tokens") or 0
-            max_new = req.get("max_new_tokens") or 0
-            frac = (gen / max_new) if max_new else 0.0
-            rates = ui.sess_rates.get(rid) or {}
-            rate = rates.get("gen") if phase == "decode" else rates.get("proc")
-            rate_text = f"{rate:.1f}" if rate is not None and rate >= 0.05 else "-"
-            eta = "-"
-            if phase == "decode" and rate and rate > 0.1 and max_new > gen:
-                eta = human_dur((max_new - gen) / rate)
-            used = prompt + gen
-            proc_text = f"{proc / prompt * 100:3.0f}%" if prompt else "  -"
-            kv_text = (human_bytes(used * kv_per_token) if kv_per_token
-                       else str(req.get("kv_mode", "-")))
-            phase_attr = "ok" if phase == "decode" else "accent"
-            rows.append([
-                (str(rid).rjust(4) + " ", "plain"),
-                (phase.ljust(8) + " ", phase_attr),
-                (human_tokens(prompt).rjust(9) + " ", "plain"),
-                (proc_text.rjust(4) + " ", "dim"),
-                (f"{human_tokens(gen)}/{human_tokens(max_new)}".rjust(16) + " ", "plain"),
-                ((f"{bar(frac, bar_d)} {frac * 100:3.0f}%").ljust(bar_d + 5) + " ",
-                 "ok" if frac > 0 else "dim"),
-                (rate_text.rjust(6) + " ", "ok" if rate_text != "-" else "dim"),
-                (eta.rjust(7) + " ", "plain"),
-                ((f"{used / max_ctx * 100:.1f}%" if max_ctx else "-").rjust(6) + " ", "plain"),
-                (human_dur((req.get("age_ms") or 0) / 1000.0).rjust(7) + " ", "plain"),
-                (kv_text.rjust(9), "dim"),
-            ])
-        rows.append([
+        headers = ["ID", "PHASE", "PROMPT", "PROC", "GEN/MAX", "PROGRESS",
+                   "TOK/S", "ETA", "CTX%", "AGE", "KV"]
+        aligns = ["r", "l", "r", "r", "r", "l", "r", "r", "r", "r", "r"]
+
+        def build_rows(bar_d):
+            """One row per active request; the progress bar is bar_d wide."""
+            out = []
+            for req in active:
+                rid = str(req.get("id", "?"))
+                phase = str(req.get("phase", "?"))
+                prompt = req.get("prompt_tokens") or 0
+                proc = req.get("prompt_processed") or 0
+                gen = req.get("generated_tokens") or 0
+                max_new = req.get("max_new_tokens") or 0
+                frac = (gen / max_new) if max_new else 0.0
+                rates = ui.sess_rates.get(rid) or {}
+                rate = rates.get("gen") if phase == "decode" else rates.get("proc")
+                rate_text = f"{rate:.1f}" if rate is not None and rate >= 0.05 else "-"
+                eta = "-"
+                if phase == "decode" and rate and rate > 0.1 and max_new > gen:
+                    eta = human_dur((max_new - gen) / rate)
+                used = prompt + gen
+                kv_text = (human_bytes(used * kv_per_token) if kv_per_token
+                           else str(req.get("kv_mode", "-")))
+                out.append([
+                    (rid, "plain"),
+                    (phase, "ok" if phase == "decode" else "accent"),
+                    (human_tokens(prompt), "plain"),
+                    (f"{proc / prompt * 100:3.0f}%" if prompt else "-", "dim"),
+                    (f"{human_tokens(gen)}/{human_tokens(max_new)}", "plain"),
+                    (f"{bar(frac, bar_d)} {frac * 100:3.0f}%",
+                     "ok" if frac > 0 else "dim"),
+                    (rate_text, "ok" if rate_text != "-" else "dim"),
+                    (eta, "plain"),
+                    (f"{used / max_ctx * 100:.1f}%" if max_ctx else "-", "plain"),
+                    (human_dur((req.get("age_ms") or 0) / 1000.0), "plain"),
+                    (kv_text, "dim"),
+                ])
+            return out
+
+        # The progress column takes whatever width the other columns leave.
+        rows = build_rows(8)
+        widths = table_widths(headers, rows)
+        other = sum(wd + 1 for i, wd in enumerate(widths) if i != 5)
+        bar_d = max(8, min(16, w - 1 - other - 6))
+        rows = build_rows(bar_d)
+        active_rows += pad_table(headers, rows, table_widths(headers, rows), aligns)
+        active_rows.append([
             ("TOK/S shows the generation rate; during prefill it shows the prompt rate.",
              "dim"),
         ])
-    sections.append(("ACTIVE SESSIONS", rows))
 
-    # --- History ---
+    # --- History (grows into the space the other sections leave) ---
     delta = ui.counters_delta
     done = ui.sess_done
-    rows = [[
+    fixed = sum(len(r) + 1 for r in (active_rows, queue_rows, kv_rows))
+    available = (h - 2) - fixed  # content rows between title bar and footer
+    hist_rows = [[
         ("Since tool start ", "hdr"),
         (f"{delta.get('completed', 0)} completed", "ok"),
         (f" · {delta.get('cancelled', 0)} cancelled", "plain"),
         (f" · {delta.get('failed', 0)} failed", "err" if delta.get("failed") else "dim"),
         (f" · {delta.get('timed_out', 0)} timed out", "dim"),
     ]]
-    if done:
-        rows.append([
-            ("ID".rjust(4) + " ", "hdr"),
-            ("DURATION".ljust(8) + " ", "hdr"),
-            ("PROMPT".rjust(9) + " ", "hdr"),
-            ("GENERATED/MAX".rjust(16) + " ", "hdr"),
-            ("STATUS", "hdr"),
-        ])
-        for entry in reversed(done[-8:]):
+    # The section needs its title plus: since-line, table head, entries,
+    # footnote - so every entry costs one row of the space left over.
+    cap = min(len(done), available - 4) if done else 0
+    if cap > 0:
+        headers = ["ID", "DURATION", "PROMPT", "GEN/MAX", "STATUS"]
+        aligns = ["r", "l", "r", "r", "l"]
+        rows = []
+        for entry in reversed(done[-cap:]):
             end = entry["end"]
             end_attr = {"completed": "ok", "cancelled": "warn",
                         "timed out": "warn", "failed": "err"}.get(end, "dim")
             rows.append([
-                (str(entry["id"]).rjust(4) + " ", "plain"),
-                (human_dur(entry["duration"]).ljust(8) + " ", "plain"),
-                (human_tokens(entry["prompt"]).rjust(9) + " ", "plain"),
-                (f"{human_tokens(entry['generated'])}/{human_tokens(entry['max_new'])}"
-                 .rjust(16) + " ", "plain"),
+                (str(entry["id"]), "plain"),
+                (human_dur(entry["duration"]), "plain"),
+                (human_tokens(entry["prompt"]), "plain"),
+                (f"{human_tokens(entry['generated'])}/{human_tokens(entry['max_new'])}",
+                 "plain"),
                 (end, end_attr),
             ])
-        rows.append([("(durations tracked between polls - approx. +/- 1 interval)", "dim")])
+        hist_rows += pad_table(headers, rows, table_widths(headers, rows), aligns)
+        hist_rows.append([
+            ("(durations tracked between polls - approx. +/- 1 interval)", "dim"),
+        ])
+    elif done:
+        hist_rows.append([("(no space for the list - terminal too small)", "dim")])
     else:
-        rows.append([(("no finished sessions yet - turns that end while the tool "
-                       "runs appear here"), "dim")])
-    sections.append(("HISTORY", rows))
+        hist_rows.append([(("no finished sessions yet - turns that end while the tool "
+                           "runs appear here"), "dim")])
 
-    # --- Queue & scheduler ---
-    scheduler = status.get("scheduler") or {}
-    admission = status.get("admission") or {}
-    latency = status.get("latency") or {}
-    widths = scheduler.get("decode_batches_by_width") or {}
-    widths_text = " ".join(f"{k} {human_tokens(v)}" for k, v in sorted(widths.items()))
-    rows = [[
-        ("Scheduler ", "hdr"),
-        (f"queued {scheduler.get('queued', '-')}", "plain"),
-        (f" · waiting resources {scheduler.get('waiting_resources', '-')}", "dim"),
-        (f" · prefix {scheduler.get('waiting_prefix', '-')}", "dim"),
-        (f" · mask {scheduler.get('waiting_mask', '-')}", "dim"),
-        (f" · terminal {scheduler.get('terminal', '-')}", "dim"),
-    ]]
-    rows.append([
-        ("             ", "plain"),
-        ((f"prefilling {scheduler.get('prefilling', '-')} · "
-          f"decoding {scheduler.get('decoding', '-')}"), "plain"),
-        ((f" · prefill batches {human_tokens(scheduler.get('prefill_batches', '-'))} "
-         f"({human_tokens(scheduler.get('prefill_rows', '-'))} rows)"), "dim"),
-        (f" · decode batches {human_tokens(scheduler.get('decode_batches', '-'))}"
-         + (f" [{widths_text}]" if widths_text else ""), "dim"),
-    ])
-    rows.append([
-        ("Admission ", "hdr"),
-        (f"waiting {admission.get('waiting', '-')}", "plain"),
-        (f" (memory {admission.get('waiting_memory', '-')}", "dim"),
-        (f" · concurrency {admission.get('waiting_concurrency', '-')})", "dim"),
-        (f" · oldest wait {fmt_ms(admission.get('oldest_wait_ms'))}", "dim"),
-        (f" · stalled {fmt_ms(admission.get('stalled_wait_ms'))}", "dim"),
-    ])
-    native_queue = latency.get("native_queue") or {}
-    rows.append([
-        ("Engine queue ", "hdr"),
-        ((f"p50 ≤{fmt_bound(hist_percentile(native_queue, 0.5))}"
-         f" · p95 ≤{fmt_bound(hist_percentile(native_queue, 0.95))}"), "plain"),
-        (f" (cumulative {human_tokens(native_queue.get('count', '-'))} requests)", "dim"),
-    ])
-    causes = scheduler.get("prefill_unit_causes") or {}
-    cause_text = " · ".join(
-        f"{name} {human_tokens((cause or {}).get('lanes'))} lanes"
-        for name, cause in sorted(causes.items()) if (cause or {}).get("lanes")
-    )
-    if cause_text:
-        rows.append([("Prefill causes ", "hdr"), (cause_text, "dim")])
-    sections.append(("QUEUE & SCHEDULER", rows))
-
-    # --- KV spill & caches ---
-    spill = status.get("kv_spill") or {}
-    spill_req = spill.get("requests") or {}
-    spill_pages = spill.get("pages") or {}
-    write_through = spill.get("write_through") or {}
-    refused = spill_req.get("refused") or {}
-    cache = status.get("cache") or {}
-    tok_cache = status.get("tokenizer_cache") or {}
-    draft = status.get("draft_context") or {}
-    state = status.get("state") or {}
-    rows = [[
-        ("Requests ", "hdr"),
-        (f"{human_tokens(spill_req.get('resident', '-'))} resident", "ok"),
-        (f" · {human_tokens(spill_req.get('spill', '-'))} spilled",
-         "warn" if spill_req.get("spill") else "dim"),
-        (f" · {human_tokens(spill_req.get('converted', '-'))} converted", "dim"),
-        (f" · refused quota {human_tokens(refused.get('quota', '-'))}", "dim"),
-        (f" · waiting quota {human_tokens(spill_req.get('waiting_quota', '-'))}", "dim"),
-    ]]
-    rows.append([
-        ("Pages ", "hdr"),
-        ((f"{human_tokens(spill_pages.get('spilled', '-'))} spilled "
-         f"({human_bytes(spill_pages.get('spilled_bytes'))})"), "plain"),
-        ((f" · write-through {human_tokens(write_through.get('pages', '-'))} "
-          f"({human_bytes(write_through.get('bytes'))}, "
-          f"in flight {write_through.get('in_flight', '-')})"), "dim"),
-        (f" · moves {human_tokens(spill.get('spill_moves', '-'))}", "dim"),
-        (f" · unspills {human_tokens(spill.get('unspills', '-'))}", "dim"),
-    ])
-    rows.append([
-        ("Prefix cache ", "hdr"),
-        (f"{(cache.get('hit_rate') or 0) * 100:.1f}% blocks", "plain"),
-        (f" · {(cache.get('token_hit_rate') or 0) * 100:.1f}% tokens", "plain"),
-        ((f" · {human_tokens(cache.get('hits', '-'))} hits · "
-         f"{human_tokens(cache.get('cold_misses', '-'))} cold misses"), "dim"),
-        ((f" · {human_tokens(cache.get('reused_tokens', '-'))} reused · "
-         f"{human_tokens(cache.get('deduplicated_kv_tokens', '-'))} deduplicated"), "dim"),
-    ])
-    rows.append([
-        ("Tokenizer cache ", "hdr"),
-        ((f"{human_tokens(tok_cache.get('entries', '-'))} entries "
-         f"({human_bytes(tok_cache.get('bytes'))})"), "plain"),
-        ((f" · {human_tokens(tok_cache.get('hits', '-'))} hits · "
-         f"{human_tokens(tok_cache.get('misses', '-'))} misses"), "dim"),
-        (f" · {human_tokens(tok_cache.get('reused_tokens', '-'))} tokens reused", "dim"),
-    ])
-    rows.append([
-        ("Draft context ", "hdr"),
-        (f"{human_tokens(draft.get('avoided_rows', '-'))} rows avoided", "plain"),
-        (f" · {human_tokens(draft.get('materialization_rows', '-'))} materialized", "dim"),
-        (f" · {human_tokens(draft.get('resets', '-'))} resets", "dim"),
-        ("   State ", "hdr"),
-        ((f"{human_tokens(state.get('entries', '-'))} entries · "
-         f"{state.get('in_use', '-')} in use · {state.get('active_lanes', '-')} lanes"), "dim"),
-    ])
-    sections.append(("KV SPILL & CACHE", rows))
-    return sections
+    return [("ACTIVE SESSIONS", active_rows),
+            ("HISTORY", hist_rows),
+            ("QUEUE & SCHEDULER", queue_rows),
+            ("KV SPILL & CACHE", kv_rows)]
 
 
 def draw_sessions_detail(scr, ui, snap, h, w):
@@ -1423,7 +1447,7 @@ def draw_sessions_detail(scr, ui, snap, h, w):
     else:
         y = 1
         skipped = []
-        for title, rows in session_sections(status, ui, w):
+        for title, rows in session_sections(status, ui, w, h):
             if y + len(rows) + 1 > h - 1:
                 skipped.append(title)
                 continue
