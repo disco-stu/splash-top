@@ -1167,10 +1167,13 @@ def draw_memory_detail(scr, ui, snap, h, w):
         if snap.error:
             put(scr, 3, 1, snap.error, ATTRS["dim"], width=w - 2)
     else:
-        y = 1
+        # Same rhythm as the main view: blank line below the title bar,
+        # and a blank line after every section.
+        y = 2
         skipped = []
         for title, rows in memory_sections(status, snap, ui, w):
-            if y + len(rows) + 1 > h - 1:
+            needed = len(rows) + 2  # title + trailing blank line
+            if y + needed > h - 1:
                 skipped.append(title)
                 continue
             put(scr, y, 0, f"┌─ {title} " + "─" * max(0, w - len(title) - 5) + "┐",
@@ -1179,6 +1182,7 @@ def draw_memory_detail(scr, ui, snap, h, w):
             for row in rows:
                 put_segs(scr, y, 1, row, w)
                 y += 1
+            y += 1
         if skipped and y < h - 1:
             put(scr, y, 1, "... hidden (terminal too small): " + ", ".join(skipped),
                 ATTRS["dim"], width=w - 2)
@@ -1389,8 +1393,10 @@ def session_sections(status, ui, w, h):
     # --- History (grows into the space the other sections leave) ---
     delta = ui.counters_delta
     done = ui.sess_done
-    fixed = sum(len(r) + 1 for r in (active_rows, queue_rows, kv_rows))
-    available = (h - 2) - fixed  # content rows between title bar and footer
+    # The layout mirrors the main view: sections start at row 2 (blank
+    # line below the title bar) and each costs title + rows + blank line.
+    fixed = sum(len(r) + 2 for r in (active_rows, queue_rows, kv_rows))
+    room = (h - 3) - fixed  # rows left for the history section
     hist_rows = [[
         ("Since tool start ", "hdr"),
         (f"{delta.get('completed', 0)} completed", "ok"),
@@ -1398,9 +1404,9 @@ def session_sections(status, ui, w, h):
         (f" · {delta.get('failed', 0)} failed", "err" if delta.get("failed") else "dim"),
         (f" · {delta.get('timed_out', 0)} timed out", "dim"),
     ]]
-    # The section needs its title plus: since-line, table head, entries,
-    # footnote - so every entry costs one row of the space left over.
-    cap = min(len(done), available - 4) if done else 0
+    # Title + since-line + table head + footnote + blank line cost 5
+    # rows; every entry costs one more.
+    cap = min(len(done), room - 5) if done else 0
     if cap > 0:
         headers = ["ID", "DURATION", "PROMPT", "GEN/MAX", "STATUS"]
         aligns = ["r", "l", "r", "r", "l"]
@@ -1445,10 +1451,13 @@ def draw_sessions_detail(scr, ui, snap, h, w):
         if snap.error:
             put(scr, 3, 1, snap.error, ATTRS["dim"], width=w - 2)
     else:
-        y = 1
+        # Same rhythm as the main view: blank line below the title bar,
+        # and a blank line after every section.
+        y = 2
         skipped = []
         for title, rows in session_sections(status, ui, w, h):
-            if y + len(rows) + 1 > h - 1:
+            needed = len(rows) + 2  # title + trailing blank line
+            if y + needed > h - 1:
                 skipped.append(title)
                 continue
             put(scr, y, 0, f"┌─ {title} " + "─" * max(0, w - len(title) - 5) + "┐",
@@ -1457,6 +1466,7 @@ def draw_sessions_detail(scr, ui, snap, h, w):
             for row in rows:
                 put_segs(scr, y, 1, row, w)
                 y += 1
+            y += 1
         if skipped and y < h - 1:
             put(scr, y, 1, "... hidden (terminal too small): " + ", ".join(skipped),
                 ATTRS["dim"], width=w - 2)
@@ -1479,6 +1489,7 @@ HELP_TEXT = [
     ("  m         memory detail: RAM by area, RAM-to-SSD source", "plain"),
     ("  + / -     change poll interval (0.3-10 s)", "plain"),
     ("  h         close this help", "plain"),
+    ("  Esc       back to the main view, close help", "plain"),
     ("", "plain"),
     ("INFO", "hdr"),
     ("", "plain"),
@@ -1575,6 +1586,10 @@ def run(scr, fetcher):
         curses.curs_set(0)
     scr.keypad(True)
     scr.timeout(120)
+    # ncurses would otherwise wait out its escape-sequence delay (default
+    # 1 s) before delivering a lone ESC, which makes Esc feel dead. The
+    # app uses no escape-sequence keys, so a short delay is safe.
+    curses.set_escdelay(25)
     ui = UI(fetcher, fetcher.interval, fetcher.base_url)
 
     while True:
@@ -1596,8 +1611,12 @@ def run(scr, fetcher):
             ui.view = None if ui.view == "memory" else "memory"
         elif ch == ord("s"):
             ui.view = None if ui.view == "sessions" else "sessions"
-        elif ui.view and ch == 27:  # Esc (byte 27 in Python's curses)
-            ui.view = None
+        elif ch == 27:  # Esc (byte 27 in Python's curses)
+            # Back out of a detail view, or close the help overlay.
+            if ui.view:
+                ui.view = None
+            elif ui.help:
+                ui.help = False
 
         snap = fetcher.latest()
         if ui.paused:

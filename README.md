@@ -42,6 +42,7 @@ With `--url http://host:port` it also works against remote servers.
 | `m`    | memory detail (RAM budget, RAM-to-SSD, host)     |
 | `+`/`-`| change poll interval (0.3-10 s)                  |
 | `h`    | toggle help                                      |
+| `Esc`  | back to the main view / close help               |
 
 ## Requirements
 
