@@ -13,6 +13,9 @@ Polls the Splash server's /status API periodically (default: 1 s) and shows:
     and caches, and a history of finished turns.
   * memory: RAM budget by area, RAM-to-SSD sources (expert streams with live
     read rate, embeddings, KV spill, states), macOS swap and compression
+  * host: macOS system metrics - CPU, disk I/O, RAM paging and (with sudo)
+    GPU - so you can watch how requests move the machine; key y opens the
+    system detail view
 
 Usage:
     splash-top [--host HOST] [--port PORT] [--api-key KEY]
@@ -27,12 +30,14 @@ Keys:
     p      pause / resume the view
     s      session detail (rates, queue, KV spill, history)
     m      memory detail (RAM by area, RAM-to-SSD source)
+    y      system detail (CPU, disk I/O, RAM paging, GPU)
     + / -  change poll interval
     h      toggle help
 """
 
 import argparse
 import contextlib
+import ctypes
 import curses
 import json
 import locale
@@ -45,6 +50,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -247,6 +253,245 @@ def read_swap_usage():
 
 
 # --------------------------------------------------------------------------
+# macOS host metrics (CPU, disk, memory paging, optional GPU)
+# --------------------------------------------------------------------------
+
+class _CpuLoadInfo(ctypes.Structure):
+    _fields_ = [("ticks", ctypes.c_uint32 * 4)]  # user, system, idle, nice
+
+
+_CPU_LIB = {"lib": None, "tried": False}
+
+
+def cpu_ticks():
+    """Aggregate CPU tick counters [user, system, idle, nice] since boot, via
+    host_statistics(). The busy percentage follows from the delta between two
+    polls. None where unavailable (non-macOS, or the call fails)."""
+    if sys.platform != "darwin":
+        return None
+    if not _CPU_LIB["tried"]:
+        _CPU_LIB["tried"] = True
+        try:
+            lib = ctypes.CDLL("libSystem.B.dylib")
+            lib.mach_host_self.restype = ctypes.c_uint32
+            _CPU_LIB["lib"] = lib
+        except OSError:
+            _CPU_LIB["lib"] = None
+    lib = _CPU_LIB["lib"]
+    if lib is None:
+        return None
+    try:
+        info = _CpuLoadInfo()
+        count = ctypes.c_uint32(4)
+        host = lib.mach_host_self()
+        # HOST_CPU_LOAD_INFO = 3
+        if lib.host_statistics(host, 3, ctypes.byref(info), ctypes.byref(count)) != 0:
+            return None
+        return [int(t) for t in info.ticks]
+    except Exception:
+        return None
+
+
+def _run_cmd(argv):
+    """A short-lived system command's stdout, or None on any failure."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True,
+                              timeout=3).stdout
+    except Exception:
+        return None
+
+
+class SystemSampler:
+    """Samples macOS host metrics once per poll and keeps short histories for
+    the sparklines. Everything here works without elevated privileges except
+    the GPU sampler, which needs root (powermetrics) and is optional."""
+
+    def __init__(self, interval=1.0):
+        self.interval = interval
+        self._gpu_lock = threading.Lock()
+        self._gpu_stop = threading.Event()
+        self.gpu_proc = None
+        self.gpu = {"available": False, "reason": "not started"}
+        # Previous counter snapshots, for delta rates.
+        self._t = None
+        self._prev_cpu = None
+        self._prev_disk = None
+        self._prev_vm = None
+        # Sparkline histories (newest last).
+        self.hist_cpu = deque(maxlen=HISTORY)
+        self.hist_disk_r = deque(maxlen=HISTORY)
+        self.hist_disk_w = deque(maxlen=HISTORY)
+        self.hist_pageout = deque(maxlen=HISTORY)
+        self.hist_swapout = deque(maxlen=HISTORY)
+        self.hist_gpu = deque(maxlen=HISTORY)
+
+    def start(self):
+        """Start the optional GPU sampler. Only meaningful as root."""
+        if sys.platform != "darwin":
+            self.gpu = {"available": False, "reason": "macOS only"}
+            return
+        if os.geteuid() != 0:
+            self.gpu = {"available": False, "reason": "sudo required"}
+            return
+        self.gpu = {"available": False, "reason": "sampling..."}
+        threading.Thread(target=self._gpu_loop, daemon=True).start()
+
+    def stop(self):
+        self._gpu_stop.set()
+        proc = self.gpu_proc
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+
+    def _gpu_loop(self):
+        cmd = ["powermetrics", "--samplers", "gpu_power",
+               "-i", str(max(250, int(self.interval * 1000))),
+               "-n", "-1", "-b", "1"]  # -b 1: line-buffered so we read live
+        try:
+            self.gpu_proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, bufsize=1)
+        except Exception:
+            with self._gpu_lock:
+                self.gpu = {"available": False, "reason": "powermetrics failed"}
+            return
+        for line in self.gpu_proc.stdout:
+            if self._gpu_stop.is_set():
+                break
+            self._parse_gpu(line)
+
+    def _parse_gpu(self, line):
+        """Best effort: powermetrics' gpu_power output is not a stable format,
+        so pick up a residency percentage and a frequency from any GPU line.
+        The last GPU line is kept as a fallback in case nothing parses."""
+        if "GPU" not in line:
+            return
+        pct = re.search(r"([\d.]+)\s*%", line)
+        mhz = re.search(r"([\d,]+)\s*MHz", line)
+        with self._gpu_lock:
+            self.gpu["raw"] = line.strip()[:70]
+            if pct:
+                self.gpu["residency"] = float(pct.group(1))
+            if mhz:
+                self.gpu["freq"] = float(mhz.group(1).replace(",", ""))
+            if pct or mhz:
+                self.gpu["available"] = True
+                self.gpu["reason"] = ""
+
+    def sample(self):
+        """One sample of every host metric; rates come from counter deltas."""
+        now = time.monotonic()
+        dt = None if self._t is None else now - self._t
+        self._t = now
+        out = {
+            "cpu": self._cpu(),
+            "load": os.getloadavg() if hasattr(os, "getloadavg") else None,
+            "disk": self._disk(dt),
+            "mem": self._vm(dt),
+        }
+        with self._gpu_lock:
+            out["gpu"] = dict(self.gpu)
+            residency = self.gpu.get("residency")
+        # Feed the sparkline histories.
+        self.hist_cpu.append(out["cpu"].get("busy") or 0.0)
+        self.hist_disk_r.append(out["disk"].get("read_mbps") or 0.0)
+        self.hist_disk_w.append(out["disk"].get("write_mbps") or 0.0)
+        self.hist_pageout.append(out["mem"].get("pageout_ps") or 0.0)
+        self.hist_swapout.append(out["mem"].get("swapout_ps") or 0.0)
+        self.hist_gpu.append(residency or 0.0)
+        return out
+
+    # -- collectors --------------------------------------------------------
+
+    def _cpu(self):
+        cores = os.cpu_count() or 1
+        ticks = cpu_ticks()
+        if ticks is None:
+            return {"busy": None, "user": None, "sys": None, "cores": cores}
+        if self._prev_cpu is None:
+            self._prev_cpu = ticks
+            return {"busy": None, "user": None, "sys": None, "cores": cores}
+        delta = [b - a for a, b in zip(self._prev_cpu, ticks, strict=False)]
+        self._prev_cpu = ticks
+        total = sum(delta)
+        if total <= 0:
+            return {"busy": 0.0, "user": 0.0, "sys": 0.0, "cores": cores}
+        return {
+            "busy": 100.0 * (delta[0] + delta[1] + delta[3]) / total,
+            "user": 100.0 * delta[0] / total,
+            "sys": 100.0 * (delta[1] + delta[3]) / total,
+            "cores": cores,
+        }
+
+    def _disk(self, dt):
+        """Disk throughput from the IOBlockStorageDriver statistics. Several
+        driver instances exist (one is an unused placeholder with zero
+        counters); the active drive is the one with the largest totals."""
+        res = {"read_mbps": None, "write_mbps": None,
+               "read_total": None, "write_total": None}
+        if sys.platform != "darwin":
+            return res
+        out = _run_cmd(["ioreg", "-rc", "IOBlockStorageDriver"])
+        if out is None:
+            return res
+        best = (0, 0)
+        for m in re.finditer(r'"Statistics"\s*=\s*\{([^}]*)\}', out):
+            r = re.search(r'"Bytes \(Read\)"\s*=\s*(\d+)', m.group(1))
+            w = re.search(r'"Bytes \(Write\)"\s*=\s*(\d+)', m.group(1))
+            if r and w:
+                pair = (int(r.group(1)), int(w.group(1)))
+                if sum(pair) > sum(best):
+                    best = pair
+        res["read_total"], res["write_total"] = best
+        if self._prev_disk is not None and dt:
+            dr = best[0] - self._prev_disk[0]
+            dw = best[1] - self._prev_disk[1]
+            if dr >= 0 and dw >= 0:
+                res["read_mbps"] = dr / dt / 1e6
+                res["write_mbps"] = dw / dt / 1e6
+        self._prev_disk = best
+        return res
+
+    def _vm(self, dt):
+        """Memory gauges and paging/swap rates from vm_stat (pages -> bytes)."""
+        res = {"pagein_ps": None, "pageout_ps": None, "swapin_ps": None,
+               "swapout_ps": None, "free": None, "active": None, "inactive": None,
+               "wired": None, "compressed": None, "page_size": None}
+        if sys.platform != "darwin":
+            return res
+        out = _run_cmd(["vm_stat"])
+        if out is None:
+            return res
+        m = re.search(r"page size of (\d+) bytes", out)
+        ps = int(m.group(1)) if m else 4096
+        vals = {}
+        for line in out.splitlines():
+            mm = re.match(r'\s*"?([^":]+?)"?:\s+(\d+)\.', line)
+            if mm:
+                vals[mm.group(1).strip()] = int(mm.group(2))
+        res["page_size"] = ps
+        res["free"] = vals.get("Pages free", 0) * ps
+        res["active"] = vals.get("Pages active", 0) * ps
+        res["inactive"] = vals.get("Pages inactive", 0) * ps
+        res["wired"] = vals.get("Pages wired down", 0) * ps
+        res["compressed"] = vals.get("Pages occupied by compressor", 0) * ps
+        counters = {
+            "pagein": vals.get("Pageins", 0),
+            "pageout": vals.get("Pageouts", 0),
+            "swapin": vals.get("Swapins", 0),
+            "swapout": vals.get("Swapouts", 0),
+        }
+        if self._prev_vm is not None and dt:
+            for name, key in (("pagein_ps", "pagein"), ("pageout_ps", "pageout"),
+                              ("swapin_ps", "swapin"), ("swapout_ps", "swapout")):
+                delta = counters[key] - self._prev_vm[key]
+                if delta >= 0:
+                    res[name] = delta / dt
+        self._prev_vm = counters
+        return res
+
+
+# --------------------------------------------------------------------------
 # Polling thread
 # --------------------------------------------------------------------------
 
@@ -259,6 +504,7 @@ class Snapshot:
         self.record = None    # serve record
         self.key_source = None
         self.swap = None      # macOS: {total, used} from vm.swapusage
+        self.sys = None       # macOS: host metrics from SystemSampler
 
 
 class Fetcher(threading.Thread):
@@ -270,6 +516,7 @@ class Fetcher(threading.Thread):
         self.port = port
         self.api_key = api_key
         self.key_source = key_source
+        self.sampler = None     # SystemSampler, set by main()
         self.auto_tried = False
         self.interval = 1.0
         self._lock = threading.Lock()
@@ -305,6 +552,10 @@ class Fetcher(threading.Thread):
                     snap = self._fetch()
             snap.record = read_serve_record(self.port)
             snap.swap = read_swap_usage()
+            # Host metrics are independent of the server: sample them even
+            # while the server is down, so the view keeps working.
+            if self.sampler is not None:
+                snap.sys = self.sampler.sample()
             with self._lock:
                 self._snap = snap
             self._wake.wait(max(0.05, self.interval - (time.monotonic() - started)))
@@ -339,6 +590,7 @@ class UI:
         self.fetcher = fetcher
         self.interval = interval
         self.base_url = base_url
+        self.sampler = None   # SystemSampler, set by run()
         self.paused = False
         self.help = False
         self.view = None  # None | "memory" | "sessions"
@@ -930,12 +1182,81 @@ def draw_memory(ui, snap):
     return lines
 
 
+def draw_system(w, ui, snap):
+    """The main view's compact host panel: CPU, disk, memory and GPU at a
+    glance, so request activity can be watched against the machine it runs on.
+    Renders from host metrics only, so it works while the server is down."""
+    s = snap.sys or {}
+    cpu = s.get("cpu") or {}
+    disk = s.get("disk") or {}
+    mem = s.get("mem") or {}
+    gpu = s.get("gpu") or {}
+    load = s.get("load")
+    sampler = ui.sampler
+    spark_w = max(8, min(16, w // 8))
+    lines = []
+
+    # CPU (+ short history), load average, GPU
+    busy = cpu.get("busy")
+    segs = [("CPU  ", "hdr")]
+    if busy is None:
+        segs.append(("-", "dim"))
+    else:
+        segs.append((f"{busy:3.0f}%", "warn" if busy > 85 else "ok"))
+        if sampler is not None and sampler.hist_cpu:
+            segs.append((" " + sparkline(sampler.hist_cpu, spark_w), "ok"))
+        segs.append((f"  (u {cpu.get('user'):.0f} · s {cpu.get('sys'):.0f})", "dim"))
+    if load:
+        segs.append((f"   load {load[0]:.2f} {load[1]:.2f} {load[2]:.2f}", "plain"))
+    segs.append(("   GPU ", "hdr"))
+    if gpu.get("residency") is not None:
+        segs.append((f"{gpu['residency']:.0f}%", "accent"))
+        if gpu.get("freq"):
+            segs.append((f" @ {gpu['freq']:.0f} MHz", "dim"))
+    elif gpu.get("freq") is not None:
+        segs.append((f"{gpu['freq']:.0f} MHz", "accent"))
+    else:
+        segs.append((gpu.get("reason") or "n/a", "dim"))
+    lines.append(segs)
+
+    # Disk read/write rate (+ sparkline) and cumulative totals
+    r = disk.get("read_mbps")
+    wm = disk.get("write_mbps")
+    segs = [("Disk ", "hdr"), ("R ", "plain"),
+            (fmt_rate(r) if r is not None else "-", "ok" if r else "dim"),
+            (" · W ", "plain"),
+            (fmt_rate(wm) if wm is not None else "-", "plain")]
+    if sampler is not None and sampler.hist_disk_r:
+        segs.append((" " + sparkline(sampler.hist_disk_r, spark_w), "ok"))
+    if disk.get("read_total") is not None:
+        segs.append(((f"   since boot R {human_bytes(disk['read_total'])}"
+                      f" · W {human_bytes(disk['write_total'])}"), "dim"))
+    lines.append(segs)
+
+    # Memory: wired / compressor / swap, plus paging activity
+    swap = snap.swap
+    segs = [("RAM  ", "hdr")]
+    if mem.get("wired") is not None:
+        segs.append((f"wired {human_bytes(mem['wired'])}", "plain"))
+        segs.append((f" · compressor {human_bytes(mem.get('compressed'))}", "plain"))
+    if swap:
+        segs.append((f" · swap {human_bytes(swap['used'])}/{human_bytes(swap['total'])}",
+                     "warn" if swap["used"] else "dim"))
+    po = mem.get("pageout_ps")
+    so = mem.get("swapout_ps")
+    if po is not None or so is not None:
+        segs.append((f"   pageout {po or 0:.0f}/s · swapout {so or 0:.0f}/s", "plain"))
+    lines.append(segs)
+    return lines
+
+
 def draw_footer(scr, ui, snap):
     h, w = scr.getmaxyx()
     updated = "-"
     if snap.ts:
         updated = datetime.fromtimestamp(snap.ts).strftime("%H:%M:%S")
-    left = " q quit · r refresh · p pause · s sessions · m memory · +/- interval · h help "
+    left = (" q quit · r refresh · p pause · s sessions · m memory"
+            " · y system · +/- interval · h help ")
     right = f" update {updated} · interval {ui.interval:.1f}s "
     if ui.paused:
         right = " PAUSE " + right
@@ -1189,6 +1510,141 @@ def draw_memory_detail(scr, ui, snap, h, w):
 
     updated = datetime.fromtimestamp(snap.ts).strftime("%H:%M:%S") if snap.ts else "-"
     left = " m/Esc back · q quit · r refresh "
+    right = f" update {updated} "
+    put(scr, h - 1, 0, " " * w, ATTRS["rev"], width=w)
+    put(scr, h - 1, 0, left, ATTRS["rev"], width=w)
+    put(scr, h - 1, w - len(right), right, ATTRS["rev"], width=w)
+
+
+def system_sections(snap, ui, w):
+    """The system detail view's sections as (title, lines). Built from host
+    metrics only, so it works while the server is unreachable."""
+    s = snap.sys or {}
+    cpu = s.get("cpu") or {}
+    disk = s.get("disk") or {}
+    mem = s.get("mem") or {}
+    gpu = s.get("gpu") or {}
+    load = s.get("load")
+    sampler = ui.sampler
+    spark_w = max(20, min(60, w - 30))
+    sections = []
+
+    # --- CPU & load ---
+    rows = []
+    busy = cpu.get("busy")
+    head = [("CPU ", "hdr")]
+    if busy is None:
+        head.append(("- (no data yet)", "dim"))
+    else:
+        head.append((f"{busy:.1f}% busy", "warn" if busy > 85 else "ok"))
+        head.append((f"  · user {cpu.get('user'):.1f}% · sys {cpu.get('sys'):.1f}%", "dim"))
+        head.append((f"  · {cpu.get('cores', '?')} cores", "dim"))
+    rows.append(head)
+    if load:
+        rows.append([("Load  ", "hdr"),
+                     (f"{load[0]:.2f} (1m) · {load[1]:.2f} (5m) · {load[2]:.2f} (15m)",
+                      "plain")])
+    if sampler is not None and sampler.hist_cpu:
+        rows.append([("History ", "hdr"),
+                     (sparkline(sampler.hist_cpu, spark_w), "ok"),
+                     (f"  peak {max(sampler.hist_cpu):.0f}%", "dim")])
+    sections.append(("CPU & LOAD", rows))
+
+    # --- Disk I/O ---
+    rows = []
+    r = disk.get("read_mbps")
+    wm = disk.get("write_mbps")
+    rows.append([("Read ", "hdr"), (fmt_rate(r) if r is not None else "-", "ok"),
+                 ("    Write ", "hdr"), (fmt_rate(wm) if wm is not None else "-", "plain")])
+    if disk.get("read_total") is not None:
+        rows.append([("Since boot ", "dim"),
+                     ((f"R {human_bytes(disk['read_total'])} · W "
+                       f"{human_bytes(disk['write_total'])}"), "dim"),
+                     ("  (expert streams from the SSD show up here)", "dim")])
+    if sampler is not None and sampler.hist_disk_r:
+        rows.append([("Read  ", "hdr"), (sparkline(sampler.hist_disk_r, spark_w), "ok")])
+        rows.append([("Write ", "hdr"), (sparkline(sampler.hist_disk_w, spark_w), "plain")])
+    sections.append(("DISK I/O", rows))
+
+    # --- Host memory ---
+    rows = [[("Free ", "hdr"), (human_bytes(mem.get("free")), "plain"),
+             (" · active ", "plain"), (human_bytes(mem.get("active")), "plain"),
+             (" · inactive ", "plain"), (human_bytes(mem.get("inactive")), "dim")],
+            [("Wired ", "hdr"), (human_bytes(mem.get("wired")), "plain"),
+             (" · compressor ", "plain"), (human_bytes(mem.get("compressed")), "plain")]]
+    swap = snap.swap
+    if swap:
+        rows.append([("Swap ", "hdr"),
+                     (f"{human_bytes(swap['used'])}/{human_bytes(swap['total'])}",
+                      "warn" if swap["used"] else "dim")])
+    rows.append([("Paging ", "hdr"),
+                 ((f"pagein {mem.get('pagein_ps') or 0:.0f}/s · pageout "
+                   f"{mem.get('pageout_ps') or 0:.0f}/s"), "plain"),
+                 ("  ·  ", "dim"),
+                 ((f"swapin {mem.get('swapin_ps') or 0:.0f}/s · swapout "
+                   f"{mem.get('swapout_ps') or 0:.0f}/s"), "plain")])
+    if sampler is not None and sampler.hist_swapout:
+        rows.append([("Swap-out ", "hdr"),
+                     (sparkline(sampler.hist_swapout, spark_w), "warn")])
+    sections.append(("HOST MEMORY", rows))
+
+    # --- GPU (optional, needs root) ---
+    rows = []
+    if gpu.get("residency") is not None or gpu.get("freq") is not None:
+        segs = [("GPU ", "hdr")]
+        if gpu.get("residency") is not None:
+            segs.append((f"{gpu['residency']:.1f}% residency", "accent"))
+        if gpu.get("freq") is not None:
+            segs.append((f"  · frequency {gpu['freq']:.0f} MHz", "dim"))
+        rows.append(segs)
+        if sampler is not None and gpu.get("residency") is not None \
+                and sampler.hist_gpu:
+            rows.append([("History ", "hdr"),
+                         (sparkline(sampler.hist_gpu, spark_w), "accent")])
+    elif gpu.get("raw"):
+        # powermetrics is producing output, but none of it parsed - show it.
+        rows.append([("GPU ", "hdr"), ("powermetrics output (unparsed):", "plain")])
+        rows.append([(gpu["raw"], "dim")])
+    else:
+        rows.append([("GPU ", "hdr"), (gpu.get("reason") or "unavailable", "warn")])
+        rows.append([(("Start splash-top with sudo to sample GPU utilisation "
+                       "(powermetrics)."), "dim")])
+    rows.append([(("DRAM bandwidth is not exposed on macOS without private "
+                   "APIs; the disk I/O and SSD expert-stream rate above are the "
+                   "observable proxies."), "dim")])
+    sections.append(("GPU", rows))
+    return sections
+
+
+def draw_system_detail(scr, ui, snap, h, w):
+    right = datetime.now().strftime("%H:%M:%S") + " "
+    put(scr, 0, 0, " " * w, ATTRS["rev"], width=w)
+    put(scr, 0, 0, " SPLASH-TOP · SYSTEM DETAIL ", ATTRS["rev"], width=w)
+    put(scr, 0, w - len(right), right, ATTRS["rev"], width=w)
+
+    # Host metrics do not depend on the server, so they render even when the
+    # server is down. Same rhythm as the other views: blank line below the
+    # title bar, blank line after each section.
+    y = 2
+    skipped = []
+    for title, rows in system_sections(snap, ui, w):
+        needed = len(rows) + 2  # title + trailing blank line
+        if y + needed > h - 1:
+            skipped.append(title)
+            continue
+        put(scr, y, 0, f"┌─ {title} " + "─" * max(0, w - len(title) - 5) + "┐",
+            ATTRS["accent"], width=w)
+        y += 1
+        for row in rows:
+            put_segs(scr, y, 1, row, w)
+            y += 1
+        y += 1
+    if skipped and y < h - 1:
+        put(scr, y, 1, "... hidden (terminal too small): " + ", ".join(skipped),
+            ATTRS["dim"], width=w - 2)
+
+    updated = datetime.fromtimestamp(snap.ts).strftime("%H:%M:%S") if snap.ts else "-"
+    left = " y/Esc back · q quit · r refresh "
     right = f" update {updated} "
     put(scr, h - 1, 0, " " * w, ATTRS["rev"], width=w)
     put(scr, h - 1, 0, left, ATTRS["rev"], width=w)
@@ -1487,6 +1943,7 @@ HELP_TEXT = [
     ("  p         pause / resume the view", "plain"),
     ("  s         session detail: rates, queue, KV spill, history", "plain"),
     ("  m         memory detail: RAM by area, RAM-to-SSD source", "plain"),
+    ("  y         system detail: CPU, disk I/O, RAM paging, GPU", "plain"),
     ("  + / -     change poll interval (0.3-10 s)", "plain"),
     ("  h         close this help", "plain"),
     ("  Esc       back to the main view, close help", "plain"),
@@ -1499,6 +1956,10 @@ HELP_TEXT = [
     ("  Sessions are anonymous to the server: no agent identification.", "plain"),
     ("", "plain"),
     ("  Data source: GET /status of the Splash server.", "plain"),
+    ("", "plain"),
+    ("  System metrics (key y) measure the host: CPU, disk I/O, RAM", "plain"),
+    ("  paging and GPU. GPU needs sudo (powermetrics); DRAM bandwidth", "plain"),
+    ("  is not exposed on macOS.", "plain"),
 ]
 
 
@@ -1540,6 +2001,10 @@ def draw(scr, ui):
         draw_sessions_detail(scr, ui, snap, h, w)
         scr.refresh()
         return
+    if ui.view == "system":
+        draw_system_detail(scr, ui, snap, h, w)
+        scr.refresh()
+        return
 
     y = draw_header(scr, 0, w, snap, ui.base_url)
 
@@ -1547,6 +2012,7 @@ def draw(scr, ui):
         panel("RUNTIME", 2, draw_runtime(w, ui, snap)),
         panel(f"SESSIONS ({len((snap.status or {}).get('active_requests') or [])} active)",
               1, draw_sessions(w, snap, ui)),
+        panel("SYSTEM", 2, draw_system(w, ui, snap)),
         panel("QUEUE & CONNECTIONS", 3, draw_queue(snap)),
         panel("MEMORY & CACHE", 4, draw_memory(ui, snap)),
     ]
@@ -1579,7 +2045,7 @@ def draw(scr, ui):
 # Main loop
 # --------------------------------------------------------------------------
 
-def run(scr, fetcher):
+def run(scr, fetcher, sampler):
     global ATTRS
     ATTRS = make_attrs()
     with contextlib.suppress(curses.error):
@@ -1591,6 +2057,7 @@ def run(scr, fetcher):
     # app uses no escape-sequence keys, so a short delay is safe.
     curses.set_escdelay(25)
     ui = UI(fetcher, fetcher.interval, fetcher.base_url)
+    ui.sampler = sampler
 
     while True:
         ch = scr.getch()
@@ -1611,6 +2078,8 @@ def run(scr, fetcher):
             ui.view = None if ui.view == "memory" else "memory"
         elif ch == ord("s"):
             ui.view = None if ui.view == "sessions" else "sessions"
+        elif ch == ord("y"):
+            ui.view = None if ui.view == "system" else "system"
         elif ch == 27:  # Esc (byte 27 in Python's curses)
             # Back out of a detail view, or close the help overlay.
             if ui.view:
@@ -1676,13 +2145,17 @@ def main():
 
     fetcher = Fetcher(base, key, args.port, key_source)
     fetcher.interval = max(0.3, min(10.0, args.interval))
+    sampler = SystemSampler(fetcher.interval)
+    sampler.start()
+    fetcher.sampler = sampler
     fetcher.start()
     try:
-        curses.wrapper(run, fetcher)
+        curses.wrapper(run, fetcher, sampler)
     except curses.error as error:
         raise SystemExit(f"splash-top: unusable terminal ({error})") from None
     finally:
         fetcher.stop()
+        sampler.stop()
 
 
 if __name__ == "__main__":
