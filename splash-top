@@ -16,6 +16,9 @@ Polls the Splash server's /status API periodically (default: 1 s) and shows:
   * host: macOS system metrics - CPU, disk I/O, RAM paging and (with sudo)
     GPU - so you can watch how requests move the machine; key y opens the
     system detail view
+  * config: the launch parameters the server was started with, plus the
+    configured limits (memory, context, connections, batch) with usage;
+    key c opens the config detail view
 
 Usage:
     splash-top [--host HOST] [--port PORT] [--api-key KEY]
@@ -31,6 +34,7 @@ Keys:
     s      session detail (rates, queue, KV spill, history)
     m      memory detail (RAM by area, RAM-to-SSD source)
     y      system detail (CPU, disk I/O, RAM paging, GPU)
+    c      config detail (launch parameters, limits/usage)
     + / -  change poll interval
     h      toggle help
 """
@@ -250,6 +254,50 @@ def read_swap_usage():
         "total": value(match.group(1), match.group(2)),
         "used": value(match.group(3), match.group(4)),
     }
+
+
+def parse_launch(cmdline):
+    """Extract the meaningful launch parameters from a server command line.
+    Values can contain spaces (model/binary paths), so a space-separated value
+    runs until the next --flag or the end of the line."""
+    if not cmdline:
+        return {}
+
+    def flag(name):
+        match = re.search(rf"--{re.escape(name)}=(\S+)", cmdline)
+        if match:
+            return match.group(1)
+        match = re.search(rf"--{re.escape(name)}\s+(.*?)(?=\s--|\s*$)", cmdline)
+        return match.group(1).strip() if match else None
+
+    version = None
+    match = re.search(r"Splash-M1/([^\s/]+)", cmdline)
+    if match:
+        version = match.group(1)
+    return {
+        "model": flag("model"),
+        "port": flag("port"),
+        "host": flag("host"),
+        "allowed_host": flag("allowed-host"),
+        "expert_file_cache": flag("expert-file-cache"),
+        "idle_release": flag("idle-release"),
+        "version": version,
+    }
+
+
+def read_launch_params(pid):
+    """The server's command line, parsed into launch parameters. The caller
+    caches this per pid - it does not change while the server runs."""
+    if not pid:
+        return None
+    try:
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True, text=True, timeout=3,
+        ).stdout.strip()
+    except Exception:
+        return None
+    return parse_launch(out) if out else None
 
 
 # --------------------------------------------------------------------------
@@ -505,6 +553,7 @@ class Snapshot:
         self.key_source = None
         self.swap = None      # macOS: {total, used} from vm.swapusage
         self.sys = None       # macOS: host metrics from SystemSampler
+        self.launch = None    # server launch parameters (parsed command line)
 
 
 class Fetcher(threading.Thread):
@@ -517,6 +566,8 @@ class Fetcher(threading.Thread):
         self.api_key = api_key
         self.key_source = key_source
         self.sampler = None     # SystemSampler, set by main()
+        self._launch_pid = None  # pid the launch params were read for
+        self._launch = None      # parsed launch parameters (cached per pid)
         self.auto_tried = False
         self.interval = 1.0
         self._lock = threading.Lock()
@@ -551,6 +602,13 @@ class Fetcher(threading.Thread):
                     self.key_source = "auto"
                     snap = self._fetch()
             snap.record = read_serve_record(self.port)
+            # Launch parameters come from the process command line; the pid is
+            # stable, so read them once and cache until the server restarts.
+            pid = (snap.record or {}).get("pid")
+            if pid != self._launch_pid:
+                self._launch_pid = pid
+                self._launch = read_launch_params(pid)
+            snap.launch = self._launch
             snap.swap = read_swap_usage()
             # Host metrics are independent of the server: sample them even
             # while the server is down, so the view keeps working.
@@ -1256,7 +1314,7 @@ def draw_footer(scr, ui, snap):
     if snap.ts:
         updated = datetime.fromtimestamp(snap.ts).strftime("%H:%M:%S")
     left = (" q quit · r refresh · p pause · s sessions · m memory"
-            " · y system · +/- interval · h help ")
+            " · y system · c config · +/- interval · h help ")
     right = f" update {updated} · interval {ui.interval:.1f}s "
     if ui.paused:
         right = " PAUSE " + right
@@ -1651,6 +1709,147 @@ def draw_system_detail(scr, ui, snap, h, w):
     put(scr, h - 1, w - len(right), right, ATTRS["rev"], width=w)
 
 
+def config_sections(snap, ui, w):
+    """The config detail view's sections: how the server was launched, and how
+    its configured limits are being used. Launch parameters come from the
+    process command line, limits from /status - each degrades on its own."""
+    status = snap.status or {}
+    launch = snap.launch or {}
+    sections = []
+
+    # --- Launch parameters ---
+    rows = []
+    if launch:
+        rows.append([("model   ", "hdr"), (launch.get("model") or "-", "plain")])
+        serve = []
+        if launch.get("port"):
+            serve.append(f"port {launch['port']}")
+        if launch.get("host"):
+            serve.append(f"bind {launch['host']}")
+        if launch.get("allowed_host"):
+            serve.append(f"allowed-host {launch['allowed_host']}")
+        if serve:
+            rows.append([("serve   ", "hdr"), (" · ".join(serve), "plain")])
+        opts = []
+        if launch.get("expert_file_cache") is not None:
+            opts.append(f"expert-file-cache {launch['expert_file_cache']}")
+        if launch.get("idle_release") is not None:
+            opts.append(f"idle-release {launch['idle_release']}")
+        if opts:
+            rows.append([("options ", "hdr"), (" · ".join(opts), "plain")])
+        if launch.get("version"):
+            rows.append([("engine  ", "hdr"), (f"Splash-M1 {launch['version']}", "dim")])
+    else:
+        rows.append([("launch parameters unavailable", "dim")])
+    sections.append(("LAUNCH", rows))
+
+    # --- Limits & usage ---
+    rows = []
+    if not status:
+        rows.append([("server unreachable - limits come from /status", "dim")])
+        sections.append(("LIMITS & USAGE", rows))
+        return sections
+
+    gov = status.get("memory_governor") or {}
+    budget = (status.get("memory_plan") or {}).get("budget") or {}
+    metrics = status.get("metrics") or {}
+    decode_batch = metrics.get("current_decode_batch") or {}
+    connections = (status.get("http") or {}).get("connections") or {}
+    experts = status.get("streamed_experts") or {}
+    weights = status.get("weights") or {}
+    active = status.get("active_requests") or []
+
+    # Memory budget: the hard limit against what is charged to it
+    limit = gov.get("limit_bytes")
+    charged = gov.get("charged_bytes")
+    headroom = gov.get("headroom_bytes")
+    if limit:
+        frac = (charged / limit) if charged else 0.0
+        bar_w = max(14, min(36, w - 56))
+        rows.append([("memory  ", "hdr"),
+                     (f"limit {human_bytes(limit)}", "plain"),
+                     (f" · charged {human_bytes(charged)}", "plain"),
+                     (f" · headroom {human_bytes(headroom)}",
+                      "ok" if (headroom or 0) > 1e9 else "warn"),
+                     ("  ", "plain"),
+                     (bar(frac, bar_w), "warn" if frac > 0.95 else "ok"),
+                     (f" {frac * 100:.0f}%", "plain")])
+    # Decode batch width against the configured maximum
+    max_bw = budget.get("maximum_batch_width")
+    cur_bw = decode_batch.get("width") if decode_batch.get("valid") else None
+    rows.append([("batch   ", "hdr"),
+                 (f"max width {max_bw if max_bw is not None else '-'}", "plain"),
+                 (f" · decode width {cur_bw if cur_bw is not None else '-'}", "plain")])
+    # Connections against capacity
+    cap = connections.get("capacity")
+    act = connections.get("active")
+    rows.append([("connect ", "hdr"),
+                 (f"capacity {cap if cap is not None else '-'}", "plain"),
+                 (f" · active {act if act is not None else '-'}", "ok" if act else "plain")])
+    # Context: the per-request limit against the largest active request
+    max_ctx = status.get("maximum_context_tokens") or \
+        (status.get("capabilities") or {}).get("max_context_tokens")
+    largest = max(((r.get("prompt_tokens") or 0) + (r.get("generated_tokens") or 0)
+                   for r in active), default=0)
+    ctx = [("context ", "hdr"),
+           (f"max {human_tokens(max_ctx) if max_ctx else '-'} tokens", "plain")]
+    if active and max_ctx:
+        ctx.append(((f" · largest active {human_tokens(largest)} "
+                     f"({largest / max_ctx * 100:.1f}%)"), "plain"))
+    elif active:
+        ctx.append((f" · largest active {human_tokens(largest)}", "plain"))
+    else:
+        ctx.append((" · none active", "dim"))
+    rows.append(ctx)
+    # Expert file cache: the --expert-file-cache flag against its live usage
+    hit = (experts.get("decode") or {}).get("hit_rate")
+    ssd = ui.rates.get("experts")
+    rows.append([("experts ", "hdr"),
+                 (f"file-cache {launch.get('expert_file_cache', '-')}", "plain"),
+                 ((f" · decode hit {hit * 100:.1f}%" if hit is not None else ""), "plain"),
+                 (f" · SSD {fmt_rate(ssd)}", "ok" if ssd else "dim")])
+    # Idle release: the --idle-release flag against the weights state
+    wstate = "released" if weights.get("released") else (
+        "restoring" if weights.get("restoring") else "loaded")
+    rows.append([("idle    ", "hdr"),
+                 (f"release {launch.get('idle_release', '-')}", "plain"),
+                 (f" · weights {wstate}", "ok" if wstate == "loaded" else "warn")])
+    sections.append(("LIMITS & USAGE", rows))
+    return sections
+
+
+def draw_config_detail(scr, ui, snap, h, w):
+    right = datetime.now().strftime("%H:%M:%S") + " "
+    put(scr, 0, 0, " " * w, ATTRS["rev"], width=w)
+    put(scr, 0, 0, " SPLASH-TOP · CONFIG ", ATTRS["rev"], width=w)
+    put(scr, 0, w - len(right), right, ATTRS["rev"], width=w)
+
+    y = 2
+    skipped = []
+    for title, rows in config_sections(snap, ui, w):
+        needed = len(rows) + 2  # title + trailing blank line
+        if y + needed > h - 1:
+            skipped.append(title)
+            continue
+        put(scr, y, 0, f"┌─ {title} " + "─" * max(0, w - len(title) - 5) + "┐",
+            ATTRS["accent"], width=w)
+        y += 1
+        for row in rows:
+            put_segs(scr, y, 1, row, w)
+            y += 1
+        y += 1
+    if skipped and y < h - 1:
+        put(scr, y, 1, "... hidden (terminal too small): " + ", ".join(skipped),
+            ATTRS["dim"], width=w - 2)
+
+    updated = datetime.fromtimestamp(snap.ts).strftime("%H:%M:%S") if snap.ts else "-"
+    left = " c/Esc back · q quit · r refresh "
+    right = f" update {updated} "
+    put(scr, h - 1, 0, " " * w, ATTRS["rev"], width=w)
+    put(scr, h - 1, 0, left, ATTRS["rev"], width=w)
+    put(scr, h - 1, w - len(right), right, ATTRS["rev"], width=w)
+
+
 def session_sections(status, ui, w, h):
     """The session detail view's sections as (title, lines).
 
@@ -1944,6 +2143,7 @@ HELP_TEXT = [
     ("  s         session detail: rates, queue, KV spill, history", "plain"),
     ("  m         memory detail: RAM by area, RAM-to-SSD source", "plain"),
     ("  y         system detail: CPU, disk I/O, RAM paging, GPU", "plain"),
+    ("  c         config: launch parameters and limits/usage", "plain"),
     ("  + / -     change poll interval (0.3-10 s)", "plain"),
     ("  h         close this help", "plain"),
     ("  Esc       back to the main view, close help", "plain"),
@@ -1960,6 +2160,10 @@ HELP_TEXT = [
     ("  System metrics (key y) measure the host: CPU, disk I/O, RAM", "plain"),
     ("  paging and GPU. GPU needs sudo (powermetrics); DRAM bandwidth", "plain"),
     ("  is not exposed on macOS.", "plain"),
+    ("", "plain"),
+    ("  Config (key c) shows the launch parameters the server was", "plain"),
+    ("  started with (from its process command line) and the", "plain"),
+    ("  configured limits with their current usage.", "plain"),
 ]
 
 
@@ -2003,6 +2207,10 @@ def draw(scr, ui):
         return
     if ui.view == "system":
         draw_system_detail(scr, ui, snap, h, w)
+        scr.refresh()
+        return
+    if ui.view == "config":
+        draw_config_detail(scr, ui, snap, h, w)
         scr.refresh()
         return
 
@@ -2080,6 +2288,8 @@ def run(scr, fetcher, sampler):
             ui.view = None if ui.view == "sessions" else "sessions"
         elif ch == ord("y"):
             ui.view = None if ui.view == "system" else "system"
+        elif ch == ord("c"):
+            ui.view = None if ui.view == "config" else "config"
         elif ch == 27:  # Esc (byte 27 in Python's curses)
             # Back out of a detail view, or close the help overlay.
             if ui.view:

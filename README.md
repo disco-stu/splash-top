@@ -36,6 +36,10 @@ With `--url http://host:port` it also works against remote servers.
 - **System detail (`y`)**: CPU & load with history, disk read/write rates and
   cumulative totals, host memory (free/active/wired/compressor, swap, paging
   rates), and GPU residency/frequency (when run with sudo)
+- **Config detail (`c`)**: the launch parameters the server was started with
+  (model, port, bind/allowed host, expert-file-cache, idle release, engine
+  version) and the configured limits with usage (memory budget, batch width,
+  connections, context, expert cache, idle release)
 
 ## Keys
 
@@ -47,6 +51,7 @@ With `--url http://host:port` it also works against remote servers.
 | `s`    | session detail (rates, queue, KV spill, history) |
 | `m`    | memory detail (RAM budget, RAM-to-SSD, host)     |
 | `y`    | system detail (CPU, disk, RAM paging, GPU)       |
+| `c`    | config detail (launch parameters, limits/usage) |
 | `+`/`-`| change poll interval (0.3-10 s)                  |
 | `h`    | toggle help                                      |
 | `Esc`  | back to the main view / close help               |
@@ -61,3 +66,7 @@ privileges (`host_statistics`, `ioreg`, `vm_stat`). GPU utilisation
 additionally needs root: start `splash-top` with `sudo` to sample it via
 `powermetrics`. True DRAM bandwidth is not exposed on macOS without private
 APIs; disk I/O and the SSD expert-stream rate are the observable proxies.
+
+The config view (key `c`) reads the server's launch parameters from its
+process command line (`ps`), so they reflect exactly how Splash-M1 started
+the server; the limits/usage come from `GET /status`.
