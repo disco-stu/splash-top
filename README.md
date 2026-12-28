@@ -2,30 +2,25 @@
 
 Real-time ncurses monitor for the local Splash server and its sessions.
 
-## Screenshots
+## Documentation
 
-The main view with six live sessions (animated):
+Detailed reference for every area and value the tool shows, with
+screenshots:
 
-![splash-top main view](docs/main.gif)
+- [Main view](docs/main-view.md) - header, RUNTIME, SESSIONS, SYSTEM,
+  QUEUE & CONNECTIONS, MEMORY & CACHE
+- [Session detail (`s`)](docs/sessions.md) - active sessions, finished-turn
+  history, queue & scheduler internals, KV spill and caches
+- [Memory detail (`m`)](docs/memory.md) - RAM budget by area, RAM-to-SSD
+  sources, macOS host values
+- [System detail (`y`)](docs/system.md) - CPU, disk I/O, host memory, GPU
+- [Config detail (`c`)](docs/config.md) - launch parameters and limits with
+  usage
 
-**Session detail (`s`)** - per-session rates and ETA, queue internals, KV
-spill and a history of finished turns:
-
-![session detail view](docs/sessions.png)
-
-**Memory detail (`m`)** - RAM budget by governor account, RAM-to-SSD
-sources and host values:
-
-![memory detail view](docs/memory.png)
-
-**System detail (`y`)** - CPU and load, disk I/O, host memory, GPU:
-
-![system detail view](docs/system.png)
-
-**Config detail (`c`)** - launch parameters and the configured limits with
-live usage:
-
-![config detail view](docs/config.png)
+Common to all views: server values come from `GET /status` (schema v8),
+host values from sudo-free macOS samplers; rates and per-session speeds
+are EMA-smoothed (0.6 old / 0.4 new) deltas between polls, histories keep
+240 samples.
 
 ## Run
 
