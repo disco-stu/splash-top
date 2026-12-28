@@ -4,6 +4,26 @@ Real-time ncurses monitor for the local Splash server and its sessions.
 
 ![splash-top main view](docs/main.gif)
 
+splash-top is a terminal dashboard for people running local LLM inference:
+it shows live what the connected agents do to the server and the machine -
+decode/prefill throughput, one row per active request, queue and admission
+load, the RAM budget and KV spill to SSD, and macOS host metrics (CPU,
+disk, paging, GPU). It reads the server's own `GET /status` API: nothing
+to instrument, no dashboard server to run, and one Python file with
+standard-library-only dependencies.
+
+Highlights:
+
+- **Zero dependencies** - a single Python file, standard library only
+- **Per-agent sessions** - one row per active inference request: phase,
+  progress, live rate, ETA, context and KV
+- **Server and machine in one view** - throughput and queue next to CPU,
+  disk and RAM paging, so request activity can be watched against the host
+- **Memory story** - RAM budget by area, MoE expert streams with live SSD
+  rate, KV spill and caches
+- **Degrades gracefully** - host metrics render while the server is down;
+  optional table columns drop out on narrow terminals
+
 ## Documentation
 
 Detailed reference for every area and value the tool shows, with
@@ -24,17 +44,20 @@ host values from sudo-free macOS samplers; rates and per-session speeds
 are EMA-smoothed (0.6 old / 0.4 new) deltas between polls, histories keep
 240 samples.
 
-## Run
+## Quickstart
 
 ```bash
-splash-top [--port PORT] [--host HOST] [--api-key KEY] [--interval SECONDS]
-# or from this folder:
+git clone https://github.com/disco-stu/splash-top.git
+cd splash-top
 ./splash-top
+# or put it on your PATH:
+ln -s "$PWD/splash-top" ~/.local/bin/splash-top
 ```
 
-The API key comes from `--api-key`, `$SPLASH_API_KEY` or - best effort - from
-the server process (serve record). Default: `127.0.0.1:8000` or `$SPLASH_PORT`.
-With `--url http://host:port` it also works against remote servers.
+The API key is discovered from the server process when possible; otherwise
+set `SPLASH_API_KEY` or pass `--api-key`. Defaults: `127.0.0.1:8000` or
+`$SPLASH_PORT`; with `--url http://host:port` it also works against remote
+servers.
 
 ## Display
 
