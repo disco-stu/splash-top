@@ -2,6 +2,8 @@
 
 Real-time ncurses monitor for the local Splash server and its sessions.
 
+![splash-top main view](docs/main.gif)
+
 ## Documentation
 
 Detailed reference for every area and value the tool shows, with
