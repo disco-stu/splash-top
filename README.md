@@ -2,6 +2,31 @@
 
 Real-time ncurses monitor for the local Splash server and its sessions.
 
+## Screenshots
+
+The main view with six live sessions (animated):
+
+![splash-top main view](docs/main.gif)
+
+**Session detail (`s`)** - per-session rates and ETA, queue internals, KV
+spill and a history of finished turns:
+
+![session detail view](docs/sessions.png)
+
+**Memory detail (`m`)** - RAM budget by governor account, RAM-to-SSD
+sources and host values:
+
+![memory detail view](docs/memory.png)
+
+**System detail (`y`)** - CPU and load, disk I/O, host memory, GPU:
+
+![system detail view](docs/system.png)
+
+**Config detail (`c`)** - launch parameters and the configured limits with
+live usage:
+
+![config detail view](docs/config.png)
+
 ## Run
 
 ```bash
