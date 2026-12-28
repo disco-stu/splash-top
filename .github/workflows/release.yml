@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build release asset
+        id: asset
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          asset="splash-top-${version}.tar.gz"
+          tar -czf "$asset" splash-top LICENSE
+          echo "name=$asset" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$asset" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          sha256sum "$asset"
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          ASSET: ${{ steps.asset.outputs.name }}
+          SHA256: ${{ steps.asset.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          # Release notes come from the annotated tag message; fall back to
+          # a one-liner for lightweight tags.
+          msg="$(git tag -l --format='%(contents)' "$TAG" || true)"
+          if [ -z "${msg//[[:space:]]/}" ]; then
+            msg="Release ${TAG}."
+          fi
+          {
+            printf '%s\n\n' "$msg"
+            printf 'sha256 (for the Homebrew formula): `%s`\n' "$SHA256"
+          } > release-notes.md
+          gh release create "$TAG" "$ASSET" \
+            --title "splash-top ${TAG}" \
+            --notes-file release-notes.md
