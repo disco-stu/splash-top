@@ -95,3 +95,7 @@ APIs; disk I/O and the SSD expert-stream rate are the observable proxies.
 The config view (key `c`) reads the server's launch parameters from its
 process command line (`ps`), so they reflect exactly how Splash-M1 started
 the server; the limits/usage come from `GET /status`.
+
+## License
+
+MIT - see [LICENSE](LICENSE).
