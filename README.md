@@ -46,6 +46,15 @@ are EMA-smoothed (0.6 old / 0.4 new) deltas between polls, histories keep
 
 ## Quickstart
 
+With Homebrew (macOS and Linux):
+
+```bash
+brew tap disco-stu/tap
+brew install splash-top
+```
+
+Or from a clone:
+
 ```bash
 git clone https://github.com/disco-stu/splash-top.git
 cd splash-top
