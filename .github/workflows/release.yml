@@ -43,6 +43,15 @@ jobs:
             printf '%s\n\n' "$msg"
             printf 'sha256 (for the Homebrew formula): `%s`\n' "$SHA256"
           } > release-notes.md
-          gh release create "$TAG" "$ASSET" \
-            --title "splash-top ${TAG}" \
-            --notes-file release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Re-run for an existing tag: update the notes and replace the
+            # asset instead of failing on the existing release.
+            gh release edit "$TAG" \
+              --title "splash-top ${TAG}" \
+              --notes-file release-notes.md
+            gh release upload "$TAG" "$ASSET" --clobber
+          else
+            gh release create "$TAG" "$ASSET" \
+              --title "splash-top ${TAG}" \
+              --notes-file release-notes.md
+          fi
