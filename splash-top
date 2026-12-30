@@ -24,7 +24,7 @@ Polls the Splash server's /status API periodically (default: 1 s) and shows:
 
 Usage:
     splash-top [--host HOST] [--port PORT] [--api-key KEY]
-               [--interval SECONDS] [--url BASE-URL]
+               [--interval SECONDS] [--url BASE-URL] [--version]
 
 The API key comes from --api-key, the SPLASH_API_KEY environment variable or
 - best effort - from the server process's environment (serve record).
@@ -142,7 +142,10 @@ def hist_percentile(hist, q):
     if not count or not buckets:
         return None
     target = count * q
-    items = sorted((float(k), v) for k, v in buckets.items() if k != "+Inf")
+    try:
+        items = sorted((float(k), v) for k, v in buckets.items() if k != "+Inf")
+    except (TypeError, ValueError):
+        return None
     for bound, cumulative in items:
         if cumulative >= target:
             return bound
@@ -407,10 +410,18 @@ class SystemSampler:
             with self._gpu_lock:
                 self.gpu = {"available": False, "reason": "powermetrics failed"}
             return
-        for line in self.gpu_proc.stdout:
+        try:
+            # stop() may have run before the process existed; never leave a
+            # root process running after shutdown.
             if self._gpu_stop.is_set():
-                break
-            self._parse_gpu(line)
+                return
+            for line in self.gpu_proc.stdout:
+                if self._gpu_stop.is_set():
+                    break
+                self._parse_gpu(line)
+        finally:
+            with contextlib.suppress(Exception):
+                self.gpu_proc.terminate()
 
     def _parse_gpu(self, line):
         """Best effort: powermetrics' gpu_power output is not a stable format,
@@ -596,31 +607,39 @@ class Fetcher(threading.Thread):
             # forces the next poll immediately.
             self._wake.clear()
             started = time.monotonic()
-            snap = self._fetch()
-            if snap.kind == "auth" and not self.auto_tried:
-                # Try to discover a key from the server process, once.
-                self.auto_tried = True
-                key = discover_api_key(self.port)
-                if key:
-                    self.api_key = key
-                    self.key_source = "auto"
-                    snap = self._fetch()
-            snap.record = read_serve_record(self.port)
-            # Launch parameters come from the process command line; the pid is
-            # stable, so read them once and cache until the server restarts.
-            pid = (snap.record or {}).get("pid")
-            if pid != self._launch_pid:
-                self._launch_pid = pid
-                self._launch = read_launch_params(pid)
-            snap.launch = self._launch
-            snap.swap = read_swap_usage()
-            # Host metrics are independent of the server: sample them even
-            # while the server is down, so the view keeps working.
-            if self.sampler is not None:
-                snap.sys = self.sampler.sample()
-            with self._lock:
-                self._snap = snap
+            try:
+                self._poll_once()
+            except Exception:
+                # The polling thread must never die silently: one bad
+                # response or sampler hiccup must not freeze the view.
+                pass
             self._wake.wait(max(0.05, self.interval - (time.monotonic() - started)))
+
+    def _poll_once(self):
+        snap = self._fetch()
+        if snap.kind == "auth" and not self.auto_tried:
+            # Try to discover a key from the server process, once.
+            self.auto_tried = True
+            key = discover_api_key(self.port)
+            if key:
+                self.api_key = key
+                self.key_source = "auto"
+                snap = self._fetch()
+        snap.record = read_serve_record(self.port)
+        # Launch parameters come from the process command line; the pid is
+        # stable, so read them once and cache until the server restarts.
+        pid = (snap.record or {}).get("pid")
+        if pid != self._launch_pid:
+            self._launch_pid = pid
+            self._launch = read_launch_params(pid)
+        snap.launch = self._launch
+        snap.swap = read_swap_usage()
+        # Host metrics are independent of the server: sample them even
+        # while the server is down, so the view keeps working.
+        if self.sampler is not None:
+            snap.sys = self.sampler.sample()
+        with self._lock:
+            self._snap = snap
 
     def _fetch(self):
         snap = Snapshot()
@@ -655,7 +674,7 @@ class UI:
         self.sampler = None   # SystemSampler, set by run()
         self.paused = False
         self.help = False
-        self.view = None  # None | "memory" | "sessions"
+        self.view = None  # None | "memory" | "sessions" | "system" | "config"
         self.hist_decode = []
         self.hist_sessions = []
         self.last_ts = 0.0
@@ -731,12 +750,16 @@ class UI:
         ending in one poll stay ambiguous)."""
         instance_id = (status.get("instance") or {}).get("id")
         if self.instance_id is not None and instance_id != self.instance_id:
-            # The server restarted: start the tracking over.
+            # The server restarted: start the tracking over. Cumulative
+            # read counters restart too, so the live rates reset with them.
             self.sess_prev.clear()
             self.sess_rates.clear()
             self.sess_seen.clear()
             self.sess_done.clear()
             self.counters_delta.clear()
+            self.rates.clear()
+            self.rate_prev.clear()
+            self.rate_ts = 0.0
         self.instance_id = instance_id
 
         active = status.get("active_requests") or []
@@ -997,9 +1020,9 @@ def draw_runtime(w, ui, snap):
     if cache:
         lines.append([
             ("Prefix cache ", "hdr"),
-            (f"{cache.get('hit_rate', 0) * 100:.1f}%", "ok"),
+            (f"{(cache.get('hit_rate') or 0) * 100:.1f}%", "ok"),
             (" blocks · ", "plain"),
-            (f"{cache.get('token_hit_rate', 0) * 100:.1f}%", "ok"),
+            (f"{(cache.get('token_hit_rate') or 0) * 100:.1f}%", "ok"),
             (" tokens · ", "plain"),
             (human_tokens(cache.get("reused_tokens")), "plain"),
             (" tokens reused", "dim"),
@@ -2005,7 +2028,7 @@ def session_sections(status, ui, w, h):
             """One row per active request; the progress bar is bar_d wide."""
             out = []
             for req in active:
-                rid = str(req.get("id", "?"))
+                rid = req.get("id", "?")  # raw id: keys into sess_rates
                 phase = str(req.get("phase", "?"))
                 prompt = req.get("prompt_tokens") or 0
                 proc = req.get("prompt_processed") or 0
@@ -2022,7 +2045,7 @@ def session_sections(status, ui, w, h):
                 kv_text = (human_bytes(used * kv_per_token) if kv_per_token
                            else str(req.get("kv_mode", "-")))
                 out.append([
-                    (rid, "plain"),
+                    (str(rid), "plain"),
                     (phase, "ok" if phase == "decode" else "accent"),
                     (human_tokens(prompt), "plain"),
                     (f"{proc / prompt * 100:3.0f}%" if prompt else "-", "dim"),
